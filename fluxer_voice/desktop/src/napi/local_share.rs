@@ -19,7 +19,15 @@ use crate::video::hw_probe::start_hardware_probe;
 const FRAMES_QUEUED_MAX: usize = 30;
 
 #[napi(object)]
+pub struct LocalScreenSharePoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[napi(object)]
 pub struct LocalScreenShareRequest {
+    /// A physical point on the screen to capture. It decides which screen, whatever `source_id` says.
+    pub screen_point: Option<LocalScreenSharePoint>,
     pub source_id: String,
     pub fps: u32,
     pub bitrate_bps: u32,
@@ -171,6 +179,16 @@ fn snapshot_to_js(snapshot: LocalShareSnapshot) -> LocalScreenShareSnapshot {
     }
 }
 
+#[cfg(windows)]
+fn screen_source_at(x: i32, y: i32) -> Option<String> {
+    crate::capture::win::screen_source_at(x, y)
+}
+
+#[cfg(not(windows))]
+fn screen_source_at(_: i32, _: i32) -> Option<String> {
+    None
+}
+
 fn share_error(error: &std::io::Error) -> napi::Error {
     napi::Error::from_reason(error.to_string())
 }
@@ -189,6 +207,12 @@ impl LocalScreenShare {
         on_notice: Function<'_, LocalScreenShareNotice, Unknown<'static>>,
         on_snapshot: Function<'_, LocalScreenShareSnapshot, Unknown<'static>>,
     ) -> Result<Self> {
+        let source_id = match request.screen_point {
+            Some(LocalScreenSharePoint { x, y }) => {
+                screen_source_at(x, y).ok_or_else(|| napi::Error::from_reason("no screen there"))?
+            }
+            None => request.source_id,
+        };
         start_hardware_probe();
         let queued = Arc::new(AtomicUsize::new(0));
         let delivered = Arc::clone(&queued);
@@ -209,7 +233,7 @@ impl LocalScreenShare {
             .build_callback(|context| Ok(snapshot_to_js(context.value)))?;
         let share = LocalShare::spawn::<PlatformCapture>(
             LocalShareRequest {
-                source_id: request.source_id,
+                source_id,
                 target: LocalShareTarget {
                     frame_rate: request.fps,
                     bitrate_bps: request.bitrate_bps,

@@ -6,6 +6,7 @@ import {createRequire} from 'node:module';
 import path from 'node:path';
 import {errorMessage} from '@electron/common/ErrorMessage';
 import {getDesktopDistributionPath} from '@electron/main/DesktopDistributionPath';
+import {sharedScreens} from '@electron/main/DisplayMedia';
 import {
 	type FluxerVoiceImportedPreviewTexture,
 	FluxerVoicePreviewSurfaces,
@@ -1128,6 +1129,7 @@ export function registerFluxerVoiceHost(): void {
 		fork: forkFluxerVoiceHost,
 		// Not resolveFluxerVoiceNative: a slow first check would turn native shares off until the app restarts.
 		nativeAvailable: startFluxerVoiceNativeProbe,
+		screenPoint: (sourceId) => sharedScreens.pointOf(sourceId),
 		processesChanged: reportStreamingHosts('share'),
 	});
 	localScreenShares = shares;

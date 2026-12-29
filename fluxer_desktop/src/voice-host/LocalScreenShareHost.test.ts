@@ -222,6 +222,7 @@ describe('LocalScreenShareLauncher', () => {
 				return child;
 			},
 			nativeAvailable: async () => available,
+			screenPoint: (sourceId) => (sourceId === 'screen:1:0' ? {x: 1720, y: 720} : null),
 			processesChanged: (ids) => priorities.push(ids),
 		});
 		const delivered: Array<number> = [];
@@ -280,6 +281,23 @@ describe('LocalScreenShareLauncher', () => {
 		expect(priorities.at(-1)).toEqual([101]);
 		processes[0].exit();
 		expect(priorities.at(-1)).toEqual([]);
+	});
+
+	it('tells the engine where the chosen screen is, because it numbers screens in its own order', async () => {
+		const {launcher, processes, link} = launcherHarness();
+		const request = {...REQUEST, sourceId: 'screen:1:0'};
+		await launcher.request(link(), request);
+		expect(processes[0].posted).toEqual([
+			{type: 'localScreenShare', request: {...request, screenPoint: {x: 1720, y: 720}}},
+		]);
+	});
+
+	it('never guesses which screen was meant', async () => {
+		const {launcher, processes, link} = launcherHarness();
+		for (const sourceId of ['screen:0:0', 'screen:0x10001:0']) {
+			expect(await launcher.request(link(), {...REQUEST, sourceId})).toEqual({ok: false, reason: 'unknown_screen'});
+		}
+		expect(processes).toHaveLength(0);
 	});
 
 	it('refuses a bad request and a PC without the engine', async () => {

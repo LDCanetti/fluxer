@@ -2,8 +2,10 @@
 
 import type {MainToFluxerVoiceHostMessage} from '@electron/voice-host/FluxerVoiceHostProtocol';
 import {
+	type LocalScreenShareJob,
 	type LocalScreenSharePortResult,
 	readLocalScreenShareRequest,
+	type ScreenPoint,
 } from '@fluxer/desktop_ipc/src/LocalScreenShareContract';
 
 export interface LocalScreenShareProcess {
@@ -24,6 +26,8 @@ export interface LocalScreenShareLink {
 export interface LocalScreenShareLauncherDependencies {
 	readonly fork: () => LocalScreenShareProcess;
 	readonly nativeAvailable: () => Promise<boolean>;
+	/** A point on the screen with this source id, or null when it is not certain which screen it is. */
+	readonly screenPoint: (sourceId: string) => ScreenPoint | null;
 	readonly processesChanged: (processIds: ReadonlyArray<number>, exitedProcessIds: ReadonlyArray<number>) => void;
 }
 
@@ -46,6 +50,12 @@ export class LocalScreenShareLauncher {
 	async request(link: LocalScreenShareLink, value: unknown): Promise<LocalScreenSharePortResult> {
 		const request = readLocalScreenShareRequest(value);
 		if (request === null) return {ok: false, reason: 'invalid_request'};
+		let job: LocalScreenShareJob = request;
+		if (request.sourceId.startsWith('screen:')) {
+			const screenPoint = this.deps.screenPoint(request.sourceId);
+			if (screenPoint === null) return {ok: false, reason: 'unknown_screen'};
+			job = {...request, screenPoint};
+		}
 		const generation = ++this.generation;
 		if (!(await this.deps.nativeAvailable())) return {ok: false, reason: 'unavailable'};
 		if (generation !== this.generation) return {ok: false, reason: 'replaced'};
@@ -76,7 +86,7 @@ export class LocalScreenShareLauncher {
 		share.watcher = link.watchInvalidation(() => this.end(share));
 
 		const {host, renderer} = link.createPorts();
-		child.postMessage({type: 'localScreenShare', request}, host);
+		child.postMessage({type: 'localScreenShare', request: job}, host);
 		const portId = ++this.lastPortId;
 		if (!link.deliver(renderer, portId)) {
 			this.end(share);

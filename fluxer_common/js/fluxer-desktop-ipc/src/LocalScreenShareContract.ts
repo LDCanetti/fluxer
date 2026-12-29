@@ -19,6 +19,16 @@ export interface LocalScreenShareRequest extends LocalScreenShareTarget {
 	readonly cursor: 'always' | 'never' | 'auto';
 }
 
+export interface ScreenPoint {
+	readonly x: number;
+	readonly y: number;
+}
+
+/** What the engine gets. For a screen, the point says which one: the engine numbers screens in its own order. */
+export interface LocalScreenShareJob extends LocalScreenShareRequest {
+	readonly screenPoint?: ScreenPoint;
+}
+
 export interface LocalScreenShareStats {
 	readonly encoder: string;
 	readonly hardware: boolean;

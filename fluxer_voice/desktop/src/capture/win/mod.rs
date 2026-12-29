@@ -19,6 +19,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub use self::api::BorderlessConsent;
+pub use self::target::screen_source_at;
 pub use self::wgc::{WgcCaptureFormat, WgcDropCounterSnapshot};
 
 pub type WindowsFrameSink = Arc<dyn FrameSink<D3d11Nv12Texture>>;

@@ -4,13 +4,13 @@ use crate::capture::source_id::{DesktopSourceId, ScreenIdentity};
 use crate::capture::stall::{ForegroundMode, ForegroundProbe};
 use crate::capture::window_match::{WindowCandidate, WindowIdentity, pick_replacement};
 use std::ffi::c_void;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_ERROR_NOT_FOUND, IDXGIFactory1,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTONULL, MonitorFromWindow,
+    EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTONULL, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::UI::Shell::{
     QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
@@ -202,6 +202,12 @@ pub(super) fn foreground_probe(monitor: HMONITOR) -> ForegroundProbe {
     }
 }
 
+/// The id of the screen at a physical point. It names the monitor itself, so its order among others does not matter.
+pub fn screen_source_at(x: i32, y: i32) -> Option<String> {
+    let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) };
+    (!monitor.is_invalid()).then(|| format!("screen:{:#x}:0", monitor.0 as usize))
+}
+
 fn resolve_monitor_handle(raw: u64) -> Result<WgcTarget, String> {
     let raw =
         isize::try_from(raw).map_err(|_| format!("monitor handle {raw:#x} is out of range"))?;
@@ -300,4 +306,30 @@ fn enumerate_monitors() -> Result<Vec<HMONITOR>, String> {
         return Err("EnumDisplayMonitors failed".to_owned());
     }
     Ok(enumeration.monitors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WgcTarget, enumerate_monitors, resolve, screen_source_at};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+
+    #[test]
+    fn a_point_names_the_screen_it_is_on() {
+        for monitor in enumerate_monitors().expect("monitors") {
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            assert!(unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool());
+            let area = info.rcMonitor;
+            let id = screen_source_at(
+                area.left.midpoint(area.right),
+                area.top.midpoint(area.bottom),
+            )
+            .expect("a screen at its own middle");
+            let target = resolve(&id).expect("the screen resolves").target;
+            assert_eq!(target, WgcTarget::Monitor(monitor.0 as isize));
+        }
+        assert_eq!(screen_source_at(i32::MIN, i32::MIN), None);
+    }
 }

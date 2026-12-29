@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import type {LocalScreenShareRequest} from '@fluxer/desktop_ipc/src/LocalScreenShareContract';
+import type {LocalScreenShareJob} from '@fluxer/desktop_ipc/src/LocalScreenShareContract';
 
 export const FLUXER_VOICE_HOST_SERVICE_NAME = 'Fluxer Voice';
 
@@ -38,7 +38,7 @@ export type MainToFluxerVoiceHostMessage =
 	  }
 	| FluxerVoiceRestoreTokenUpdate
 	| {readonly type: 'warm'}
-	| {readonly type: 'localScreenShare'; readonly request: LocalScreenShareRequest}
+	| {readonly type: 'localScreenShare'; readonly request: LocalScreenShareJob}
 	| {
 			readonly type: 'screenAudioPcm';
 			readonly sampleRate: number;

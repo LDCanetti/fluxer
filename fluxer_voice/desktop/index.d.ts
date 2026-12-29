@@ -177,6 +177,8 @@ export interface LocalShareTarget {
 }
 
 export interface LocalShareRequest extends LocalShareTarget {
+	/** A physical point on the screen to capture. It decides which screen, whatever `sourceId` says. */
+	screenPoint?: {x: number; y: number};
 	sourceId: string;
 	cursor: 'always' | 'never' | 'auto';
 }

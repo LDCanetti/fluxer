@@ -7,6 +7,7 @@ import {
 	normalizeDesktopSourceTypes,
 } from '@electron/main/DisplayMediaValidation';
 import {isWaylandSession} from '@electron/main/LinuxSession';
+import {SharedScreens} from '@electron/main/SharedScreens';
 import {isActiveTabContents, isForegroundTabContents} from '@electron/main/TabsViewLookup';
 import {startWindowsScreenCaptureGuardForSource} from '@electron/main/WindowsScreenCaptureGuard';
 import {reuseWindowsCaptureItemsForSource} from '@electron/main/WindowsWindowCaptureItemReuse';
@@ -57,6 +58,11 @@ function nativeImageToDataUrl(image?: Electron.NativeImage | null): string | und
 function desktopSourceHasThumbnail(source: Electron.DesktopCapturerSource): boolean {
 	return Boolean(source.thumbnail && !source.thumbnail.isEmpty());
 }
+
+export const sharedScreens = new SharedScreens({
+	displays: () => screen.getAllDisplays(),
+	toPhysical: (point) => screen.dipToScreenPoint(point),
+});
 
 function isScreenDesktopSource(source: Electron.DesktopCapturerSource): boolean {
 	return source.id.startsWith('screen:');
@@ -368,6 +374,7 @@ export function registerDisplayMediaHandlers(): void {
 						}
 					}
 				}
+				sharedScreens.listed(sources);
 				const displays = screen.getAllDisplays();
 				const nativeDimensionsById = new Map<
 					string,
