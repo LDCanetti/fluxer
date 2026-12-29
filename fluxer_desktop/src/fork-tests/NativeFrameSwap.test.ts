@@ -8,7 +8,10 @@ import {
 	FrameCryptor,
 } from '../../../fluxer_app/pkgs/livekit-client/src/e2ee/worker/FrameCryptor.ts';
 import {ParticipantKeyHandler} from '../../../fluxer_app/pkgs/livekit-client/src/e2ee/worker/ParticipantKeyHandler.ts';
-import {NativeFrameSwap, placeholderShade} from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/NativeFrameSwap.ts';
+import {
+	NativeFrameSwap,
+	placeholderShade,
+} from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/NativeFrameSwap.ts';
 import {
 	NativeFrames,
 	publishedSize,

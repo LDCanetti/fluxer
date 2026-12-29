@@ -9,10 +9,7 @@ const KEEP_ALIVE_MS = 100;
 const PAUSE_AFTER_MS = 500;
 const KEY_FRAME_RETRY_MS = 1000;
 
-export type ToEngine =
-	| {kind: 'keyFrame'}
-	| {kind: 'paused'; paused: boolean}
-	| {kind: 'target'; bitrateBps: number};
+export type ToEngine = {kind: 'keyFrame'} | {kind: 'paused'; paused: boolean} | {kind: 'target'; bitrateBps: number};
 
 export interface FromEngine {
 	kind: 'frame';
@@ -177,10 +174,13 @@ export function placeholderShade(index: number): number {
 }
 
 function makePlaceholder(): VideoFrame {
-	return new VideoFrame(new Uint8Array((PLACEHOLDER_WIDTH * PLACEHOLDER_HEIGHT * 3) / 2).fill(placeholderShade(placeholders++)), {
-		format: 'I420',
-		codedWidth: PLACEHOLDER_WIDTH,
-		codedHeight: PLACEHOLDER_HEIGHT,
-		timestamp: Math.round(performance.now() * 1000),
-	});
+	return new VideoFrame(
+		new Uint8Array((PLACEHOLDER_WIDTH * PLACEHOLDER_HEIGHT * 3) / 2).fill(placeholderShade(placeholders++)),
+		{
+			format: 'I420',
+			codedWidth: PLACEHOLDER_WIDTH,
+			codedHeight: PLACEHOLDER_HEIGHT,
+			timestamp: Math.round(performance.now() * 1000),
+		},
+	);
 }

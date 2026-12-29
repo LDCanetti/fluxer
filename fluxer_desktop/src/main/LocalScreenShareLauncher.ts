@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import type {MainToFluxerVoiceHostMessage} from '@electron/voice-host/FluxerVoiceHostProtocol';
+import {
+	type LocalScreenSharePortResult,
+	readLocalScreenShareRequest,
+} from '@fluxer/desktop_ipc/src/LocalScreenShareContract';
+
+export interface LocalScreenShareProcess {
+	postMessage(message: MainToFluxerVoiceHostMessage, transfer?: ReadonlyArray<unknown>): void;
+	onExit(listener: () => void): void;
+	onSpawn(listener: () => void): void;
+	pid(): number | null;
+	kill(): void;
+}
+
+export interface LocalScreenShareLink {
+	/** Each side gets its control port, then its video port. */
+	createPorts(): {readonly host: ReadonlyArray<unknown>; readonly renderer: ReadonlyArray<unknown>};
+	deliver(ports: ReadonlyArray<unknown>, portId: number): boolean;
+	watchInvalidation(onInvalidated: () => void): {dispose(): void};
+}
+
+export interface LocalScreenShareLauncherDependencies {
+	readonly fork: () => LocalScreenShareProcess;
+	readonly nativeAvailable: () => Promise<boolean>;
+	readonly processesChanged: (processIds: ReadonlyArray<number>, exitedProcessIds: ReadonlyArray<number>) => void;
+}
+
+interface RunningShare {
+	readonly process: LocalScreenShareProcess;
+	watcher: {dispose(): void} | null;
+	processId: number | null;
+	exited: boolean;
+}
+
+/** Gives each native share a process of its own, so a crash in capture can't end a call. */
+export class LocalScreenShareLauncher {
+	private readonly live = new Set<RunningShare>();
+	private current: RunningShare | null = null;
+	private lastPortId = 0;
+	private generation = 0;
+
+	constructor(private readonly deps: LocalScreenShareLauncherDependencies) {}
+
+	async request(link: LocalScreenShareLink, value: unknown): Promise<LocalScreenSharePortResult> {
+		const request = readLocalScreenShareRequest(value);
+		if (request === null) return {ok: false, reason: 'invalid_request'};
+		const generation = ++this.generation;
+		if (!(await this.deps.nativeAvailable())) return {ok: false, reason: 'unavailable'};
+		if (generation !== this.generation) return {ok: false, reason: 'replaced'};
+		this.end(this.current);
+
+		let child: LocalScreenShareProcess;
+		try {
+			child = this.deps.fork();
+		} catch {
+			return {ok: false, reason: 'fork_failed'};
+		}
+		const share: RunningShare = {process: child, watcher: null, processId: null, exited: false};
+		this.current = share;
+		this.live.add(share);
+		child.onSpawn(() => {
+			if (share.exited) return;
+			share.processId = child.pid();
+			this.reportProcesses([]);
+		});
+		child.onExit(() => {
+			share.exited = true;
+			share.watcher?.dispose();
+			this.live.delete(share);
+			if (this.current === share) this.current = null;
+			this.reportProcesses(share.processId === null ? [] : [share.processId]);
+		});
+		share.watcher = link.watchInvalidation(() => this.end(share));
+
+		const {host, renderer} = link.createPorts();
+		child.postMessage({type: 'localScreenShare', request}, host);
+		const portId = ++this.lastPortId;
+		if (!link.deliver(renderer, portId)) {
+			this.end(share);
+			return {ok: false, reason: 'stale_document'};
+		}
+		return {ok: true, portId};
+	}
+
+	stop(): void {
+		this.generation++;
+		this.end(this.current);
+	}
+
+	private end(share: RunningShare | null): void {
+		if (share === null || share.exited) return;
+		if (this.current === share) this.current = null;
+		share.watcher?.dispose();
+		share.watcher = null;
+		share.process.kill();
+	}
+
+	private reportProcesses(exited: ReadonlyArray<number>): void {
+		const processIds = [...this.live].flatMap(({processId}) => (processId === null ? [] : [processId]));
+		this.deps.processesChanged(processIds, exited);
+	}
+}

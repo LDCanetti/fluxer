@@ -15,6 +15,13 @@ import {
 	type FluxerVoiceRendererAPI,
 	type FluxerVoiceWindowPortMessage,
 } from '@fluxer/desktop_ipc/src/FluxerVoiceContract';
+import {
+	LOCAL_SCREEN_SHARE_CHANNELS,
+	LOCAL_SCREEN_SHARE_WINDOW_PORT_MESSAGE_TYPE,
+	type LocalScreenSharePortResult,
+	type LocalScreenShareRequest,
+	type LocalScreenShareWindowPortMessage,
+} from '@fluxer/desktop_ipc/src/LocalScreenShareContract';
 
 interface FluxerVoicePreloadRenderer {
 	invoke: (channel: string, ...args: Array<unknown>) => Promise<unknown>;
@@ -26,7 +33,7 @@ interface FluxerVoicePreloadRenderer {
 
 interface FluxerVoicePortTarget {
 	postMessage(
-		message: FluxerVoiceWindowPortMessage | FluxerVoicePreviewSurfacesWindowMessage,
+		message: FluxerVoiceWindowPortMessage | FluxerVoicePreviewSurfacesWindowMessage | LocalScreenShareWindowPortMessage,
 		targetOrigin: string,
 		transfer: Array<Transferable>,
 	): void;
@@ -326,6 +333,27 @@ export function createFluxerVoicePreloadAPI(
 		}
 	});
 
+	renderer.on(LOCAL_SCREEN_SHARE_CHANNELS.port, (event, payload) => {
+		const portId = readPortId(payload);
+		const ports = [...(event.ports ?? [])];
+		if (portId === null || ports.length !== 2) {
+			for (const port of ports) port.close();
+			return;
+		}
+		target.postMessage({type: LOCAL_SCREEN_SHARE_WINDOW_PORT_MESSAGE_TYPE, portId}, SAME_ORIGIN_TARGET, ports);
+	});
+
+	const requestLocalScreenShare = async (request: LocalScreenShareRequest): Promise<LocalScreenSharePortResult> => {
+		if (!native) {
+			return {ok: false, reason: FluxerVoicePortRefusal.UNAVAILABLE};
+		}
+		try {
+			return (await renderer.invoke(LOCAL_SCREEN_SHARE_CHANNELS.request, request)) as LocalScreenSharePortResult;
+		} catch {
+			return {ok: false, reason: FluxerVoicePortRefusal.IPC_FAILED};
+		}
+	};
+
 	const awaitPort = (portId: number): Promise<MessagePort | null> => {
 		const ready = delivered.get(portId);
 		if (ready !== undefined) {
@@ -396,6 +424,7 @@ export function createFluxerVoicePreloadAPI(
 				};
 			},
 			openPreviewSurfaces: () => textures?.open() ?? false,
+			requestLocalScreenShare,
 		}),
 	});
 }

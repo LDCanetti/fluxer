@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import {LocalScreenShareLauncher, type LocalScreenShareProcess} from '@electron/main/LocalScreenShareLauncher';
+import {
+	type LocalScreenShareEngine,
+	type LocalScreenShareEngineEvents,
+	type LocalScreenSharePort,
+	serveLocalScreenShare,
+} from '@electron/voice-host/LocalScreenShareHost';
+import {readLocalScreenShareRequest} from '@fluxer/desktop_ipc/src/LocalScreenShareContract';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
+
+const REQUEST = {
+	sourceId: 'window:1234:0',
+	fps: 60,
+	bitrateBps: 8_000_000,
+	maxWidth: 2560,
+	maxHeight: 1440,
+	cursor: 'auto',
+} as const;
+
+class FakePort implements LocalScreenSharePort {
+	readonly sent: Array<{kind: string; [key: string]: unknown}> = [];
+	closed = false;
+	private message: (data: unknown) => void = () => {};
+	private closing: () => void = () => {};
+
+	postMessage(message: unknown): void {
+		this.sent.push(message as {kind: string});
+	}
+	onMessage(listener: (data: unknown) => void): void {
+		this.message = listener;
+	}
+	onClose(listener: () => void): void {
+		this.closing = listener;
+	}
+	start(): void {}
+	close(): void {
+		this.closed = true;
+	}
+	receive(data: unknown): void {
+		this.message(data);
+	}
+	hangUp(): void {
+		this.closing();
+	}
+	kinds(): Array<string> {
+		return this.sent.map((message) => message.kind);
+	}
+}
+
+const STATS = {encoder: 'h264_nvenc', hardware: true, fps: 60, offeredFps: 66, encodeMs: 2, width: 2560, height: 1440};
+
+function hostHarness(load?: () => never) {
+	const control = new FakePort();
+	const video = new FakePort();
+	let events: LocalScreenShareEngineEvents | undefined;
+	const engine = {
+		setTarget: vi.fn(),
+		requestKeyFrame: vi.fn(),
+		setPaused: vi.fn(),
+		retarget: vi.fn(),
+		stats: vi.fn(() => STATS),
+		stop: vi.fn(),
+	} satisfies LocalScreenShareEngine;
+	const exit = vi.fn();
+	serveLocalScreenShare(control, video, REQUEST, {
+		startEngine: (_request, given) => {
+			load?.();
+			events = given;
+			return engine;
+		},
+		exit,
+		log: () => {},
+	});
+	return {control, video, engine, exit, events: () => events as LocalScreenShareEngineEvents};
+}
+
+describe('LocalScreenShareHost', () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it('forwards frames to the port', () => {
+		const {control, video, events} = hostHarness();
+		const data = Uint8Array.from([1, 2, 3]);
+		events().onFrame({data, key: true, timestampUs: 5, width: 2560, height: 1440});
+		expect(video.sent).toEqual([{kind: 'frame', data, key: true}]);
+		expect(control.sent).toEqual([]);
+	});
+
+	it('passes bitrate, key frame and pause requests from the worker to the engine', () => {
+		const {video, engine} = hostHarness();
+		video.receive({kind: 'target', bitrateBps: 5_000_000});
+		video.receive({kind: 'keyFrame'});
+		video.receive({kind: 'paused', paused: true});
+		video.receive({kind: 'target', bitrateBps: 'much'});
+		video.receive(null);
+		expect(engine.setTarget.mock.calls).toEqual([[5_000_000]]);
+		expect(engine.requestKeyFrame).toHaveBeenCalledTimes(1);
+		expect(engine.setPaused.mock.calls).toEqual([[true]]);
+	});
+
+	it('changes quality on request and ignores a request it cannot read', () => {
+		const {control, engine} = hostHarness();
+		const target = {fps: 60, bitrateBps: 5_000_000, maxWidth: 1920, maxHeight: 1080};
+		control.receive({kind: 'retarget', ...target});
+		control.receive({kind: 'retarget', ...target, fps: 0});
+		expect(engine.retarget.mock.calls).toEqual([[target]]);
+	});
+
+	it('sends stats once a second while capturing', () => {
+		const {control, events} = hostHarness();
+		events().onNotice({kind: 'started'});
+		vi.advanceTimersByTime(2500);
+		expect(control.kinds()).toEqual(['started', 'stats', 'stats']);
+		expect(control.sent.at(-1)).toEqual({kind: 'stats', stats: STATS});
+	});
+
+	it.each([
+		['closing the port', (control: FakePort) => control.hangUp()],
+		['asking to stop', (control: FakePort) => control.receive({kind: 'stop'})],
+	])('%s stops capture', (_name, end) => {
+		const {control, video, engine, exit} = hostHarness();
+		end(control);
+		expect(engine.stop).toHaveBeenCalledTimes(1);
+		expect(video.closed).toBe(true);
+		expect(exit).toHaveBeenCalledWith(0);
+		const sent = control.sent.length;
+		vi.advanceTimersByTime(3000);
+		expect(control.sent).toHaveLength(sent);
+	});
+
+	it.each([
+		[{kind: 'ended'}, {kind: 'ended'}],
+		[
+			{kind: 'failed', detail: 'no encoder'},
+			{kind: 'failed', detail: 'no encoder'},
+		],
+	] as const)('reports %o, then leaves', (notice, expected) => {
+		const {control, exit, events} = hostHarness();
+		events().onNotice(notice);
+		expect(control.sent.at(-1)).toEqual(expected);
+		vi.advanceTimersByTime(1000);
+		expect(exit).toHaveBeenCalledWith(0);
+	});
+
+	it('an engine that fails to load reports the reason', () => {
+		const {control, exit} = hostHarness(() => {
+			throw new Error('the addon is missing');
+		});
+		expect(control.sent.at(-1)).toEqual({kind: 'failed', detail: 'the addon is missing'});
+		vi.advanceTimersByTime(1000);
+		expect(exit).toHaveBeenCalled();
+	});
+});
+
+describe('request', () => {
+	it("rejects a source id that isn't screen: or window:", () => {
+		expect(readLocalScreenShareRequest(REQUEST)).toEqual(REQUEST);
+		expect(readLocalScreenShareRequest({...REQUEST, sourceId: 'screen:0:0'})).not.toBeNull();
+		for (const sourceId of ['portal:any:0', 'game:1:0', 'window:1:0:1', 'window:1', '', 7]) {
+			expect(readLocalScreenShareRequest({...REQUEST, sourceId})).toBeNull();
+		}
+		expect(readLocalScreenShareRequest({...REQUEST, fps: 1.5})).toBeNull();
+		expect(readLocalScreenShareRequest(null)).toBeNull();
+	});
+});
+
+describe('LocalScreenShareLauncher', () => {
+	function launcherHarness(available = true) {
+		const processes: Array<LocalScreenShareProcess & {killed: boolean; posted: Array<unknown>; exit: () => void}> = [];
+		const priorities: Array<ReadonlyArray<number>> = [];
+		const launcher = new LocalScreenShareLauncher({
+			fork: () => {
+				let onExit = () => {};
+				let onSpawn = () => {};
+				const child = {
+					killed: false,
+					posted: [] as Array<unknown>,
+					postMessage(message: unknown) {
+						this.posted.push(message);
+					},
+					onExit: (listener: () => void) => {
+						onExit = listener;
+					},
+					onSpawn: (listener: () => void) => {
+						onSpawn = listener;
+					},
+					pid: () => 100 + processes.length,
+					kill() {
+						this.killed = true;
+					},
+					exit: () => onExit(),
+				};
+				processes.push(child);
+				queueMicrotask(() => onSpawn());
+				return child;
+			},
+			nativeAvailable: async () => available,
+			processesChanged: (ids) => priorities.push(ids),
+		});
+		const delivered: Array<number> = [];
+		const link = () => {
+			let invalidate = () => {};
+			return {
+				createPorts: () => ({host: ['control', 'video'], renderer: ['control-end', 'video-end']}),
+				deliver: (_ports: ReadonlyArray<unknown>, portId: number) => {
+					delivered.push(portId);
+					return true;
+				},
+				watchInvalidation: (listener: () => void) => {
+					invalidate = listener;
+					return {dispose() {}};
+				},
+				reload: () => invalidate(),
+			};
+		};
+		return {launcher, processes, priorities, delivered, link};
+	}
+
+	it('starts a process with the request and gives the window its port', async () => {
+		const {launcher, processes, delivered, link} = launcherHarness();
+		const result = await launcher.request(link(), REQUEST);
+		expect(result).toEqual({ok: true, portId: delivered[0]});
+		expect(processes[0].posted).toEqual([{type: 'localScreenShare', request: REQUEST}]);
+	});
+
+	it('a second share stops the first', async () => {
+		const {launcher, processes, link} = launcherHarness();
+		await launcher.request(link(), REQUEST);
+		await launcher.request(link(), REQUEST);
+		expect(processes.map((child) => child.killed)).toEqual([true, false]);
+	});
+
+	it('stops when the window reloads or the app quits', async () => {
+		const {launcher, processes, link} = launcherHarness();
+		const first = link();
+		await launcher.request(first, REQUEST);
+		first.reload();
+		expect(processes[0].killed).toBe(true);
+		await launcher.request(link(), REQUEST);
+		launcher.stop();
+		expect(processes[1].killed).toBe(true);
+	});
+
+	it('gives its process streaming priority until it exits', async () => {
+		const {launcher, processes, priorities, link} = launcherHarness();
+		await launcher.request(link(), REQUEST);
+		await Promise.resolve();
+		expect(priorities.at(-1)).toEqual([101]);
+		processes[0].exit();
+		expect(priorities.at(-1)).toEqual([]);
+	});
+
+	it('refuses a bad request and a PC without the engine', async () => {
+		const good = launcherHarness();
+		expect(await good.launcher.request(good.link(), {...REQUEST, sourceId: 'x'})).toEqual({
+			ok: false,
+			reason: 'invalid_request',
+		});
+		const bad = launcherHarness(false);
+		expect(await bad.launcher.request(bad.link(), REQUEST)).toEqual({ok: false, reason: 'unavailable'});
+		expect(bad.processes).toHaveLength(0);
+	});
+});

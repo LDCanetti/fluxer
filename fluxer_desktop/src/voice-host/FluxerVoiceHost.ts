@@ -7,7 +7,13 @@ import {
 	type FluxerVoiceMicrophoneAccess,
 	toFluxerVoiceHostEngine,
 } from '@electron/voice-host/FluxerVoiceHostSession';
+import {
+	type LocalScreenShareEngine,
+	type LocalScreenShareEngineEvents,
+	serveLocalScreenShare,
+} from '@electron/voice-host/LocalScreenShareHost';
 import {FluxerVoiceHostExitCode} from '@fluxer/desktop_ipc/src/FluxerVoiceContract';
+import type {LocalScreenShareRequest} from '@fluxer/desktop_ipc/src/LocalScreenShareContract';
 import {type MessagePortMain, systemPreferences} from 'electron';
 
 function loadEngine(): FluxerVoiceHostEngine {
@@ -19,6 +25,26 @@ function loadEngine(): FluxerVoiceHostEngine {
 		throw new TypeError('The fluxer-voice addon exports no FluxerVoiceNative class');
 	}
 	return toFluxerVoiceHostEngine(new (addon.FluxerVoiceNative as new () => unknown)());
+}
+
+function startLocalScreenShare(
+	request: LocalScreenShareRequest,
+	events: LocalScreenShareEngineEvents,
+): LocalScreenShareEngine {
+	const addon = require('@fluxer/fluxer-voice') as {LocalScreenShare?: unknown; loadError?: unknown};
+	if (addon.loadError instanceof Error) {
+		throw addon.loadError;
+	}
+	if (typeof addon.LocalScreenShare !== 'function') {
+		throw new TypeError('The fluxer-voice addon exports no LocalScreenShare class');
+	}
+	return new (
+		addon.LocalScreenShare as new (
+			request: LocalScreenShareRequest,
+			onFrame: LocalScreenShareEngineEvents['onFrame'],
+			onNotice: LocalScreenShareEngineEvents['onNotice'],
+		) => LocalScreenShareEngine
+	)(request, events.onFrame, events.onNotice);
 }
 
 function discardRemotePreviewHandle(endpoint: string, ntHandle: number): void {
@@ -67,6 +93,12 @@ function log(message: string, detail?: unknown): void {
 serveFluxerVoiceHostParent(process.parentPort, {
 	adaptPort,
 	loadEngine,
+	serveLocalScreenShare: (control, video, request) =>
+		serveLocalScreenShare(adaptPort(control), adaptPort(video), request, {
+			startEngine: startLocalScreenShare,
+			exit: exitSoon,
+			log,
+		}),
 	discardRemotePreviewHandle,
 	microphoneAccess: microphoneAccess(),
 	exit: exitSoon,

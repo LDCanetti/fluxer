@@ -22,6 +22,7 @@ import {
 	FluxerVoiceHostStart,
 	parseFluxerVoiceNativeCapabilities,
 } from '@fluxer/desktop_ipc/src/FluxerVoiceContract';
+import type {LocalScreenShareRequest} from '@fluxer/desktop_ipc/src/LocalScreenShareContract';
 
 interface FluxerVoiceHostParentEvent<Port extends FluxerVoiceHostTransferredPort> {
 	readonly data: unknown;
@@ -36,6 +37,7 @@ export interface FluxerVoiceHostParentPort<Port extends FluxerVoiceHostTransferr
 export interface FluxerVoiceHostParentDependencies<Port extends FluxerVoiceHostTransferredPort> {
 	readonly adaptPort: (port: Port) => FluxerVoiceHostPort;
 	readonly loadEngine: () => FluxerVoiceHostEngine;
+	readonly serveLocalScreenShare: (control: Port, video: Port, request: LocalScreenShareRequest) => void;
 	readonly discardRemotePreviewHandle: (endpoint: string, ntHandle: number) => void;
 	readonly microphoneAccess: FluxerVoiceMicrophoneAccess | null;
 	readonly exit: (code: number) => void;
@@ -89,6 +91,13 @@ export function serveFluxerVoiceHostParent<Port extends FluxerVoiceHostTransferr
 			if (session === null && preloaded === null) {
 				preloaded = preloadEngine(deps);
 				parent.postMessage({type: 'warmed', ok: preloaded.ok});
+			}
+			return;
+		}
+		if (message?.type === 'localScreenShare') {
+			const [control, video] = event.ports;
+			if (control !== undefined && video !== undefined) {
+				deps.serveLocalScreenShare(control, video, message.request);
 			}
 			return;
 		}

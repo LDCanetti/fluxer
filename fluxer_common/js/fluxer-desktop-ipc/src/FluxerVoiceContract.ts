@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import type {LocalScreenSharePortResult, LocalScreenShareRequest} from './LocalScreenShareContract';
+
 export const FLUXER_VOICE_CHANNELS = Object.freeze({
 	requestPort: 'fluxer-voice:request-port',
 	prewarm: 'fluxer-voice:prewarm',
@@ -463,4 +465,9 @@ export interface FluxerVoiceRendererAPI {
 	prewarm(): Promise<boolean>;
 	onHostExit(listener: (exit: FluxerVoiceHostExit) => void): () => void;
 	openPreviewSurfaces(): boolean;
+	/**
+	 * Starts native capture without a voice connection. On success a window message of type
+	 * LOCAL_SCREEN_SHARE_WINDOW_PORT_MESSAGE_TYPE with the same portId brings two ports: control, then video.
+	 */
+	requestLocalScreenShare(request: LocalScreenShareRequest): Promise<LocalScreenSharePortResult>;
 }

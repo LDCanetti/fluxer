@@ -14,6 +14,7 @@ import {
 } from '@electron/main/FluxerVoicePreviewSurfaces';
 import {FLUXER_VOICE_VIRTUAL_AUDIO_ENV, getVoiceVirtualAudioConfig} from '@electron/main/LaunchOptions';
 import {getLinuxSessionType} from '@electron/main/LinuxSession';
+import {LocalScreenShareLauncher, type LocalScreenShareLink} from '@electron/main/LocalScreenShareLauncher';
 import type {FluxerVoiceScreenAudioTarget} from '@electron/main/NativeAudioSink';
 import {
 	type NativeBinaryIdentity,
@@ -50,6 +51,10 @@ import {
 	type FluxerVoicePortResult,
 	parseFluxerVoiceNativeCapabilities,
 } from '@fluxer/desktop_ipc/src/FluxerVoiceContract';
+import {
+	LOCAL_SCREEN_SHARE_CHANNELS,
+	type LocalScreenSharePortResult,
+} from '@fluxer/desktop_ipc/src/LocalScreenShareContract';
 import {
 	app,
 	type ForkOptions,
@@ -1074,6 +1079,34 @@ function createPreviewSurfaces(): FluxerVoicePreviewSurfaces {
 	});
 }
 
+// Call hosts and native share hosts report separately, but streaming priority takes one list.
+const streamingHosts: Record<'call' | 'share', ReadonlyArray<number>> = {call: [], share: []};
+
+function reportStreamingHosts(kind: 'call' | 'share') {
+	return (processIds: ReadonlyArray<number>, exitedProcessIds: ReadonlyArray<number>): void => {
+		streamingHosts[kind] = processIds;
+		setStreamingPriorityVoiceHosts([...streamingHosts.call, ...streamingHosts.share], exitedProcessIds);
+	};
+}
+
+let localScreenShares: LocalScreenShareLauncher | null = null;
+
+function localScreenShareLink(owner: RendererDocumentOwner): LocalScreenShareLink {
+	return {
+		createPorts: () => {
+			const control = new MessageChannelMain();
+			const video = new MessageChannelMain();
+			return {host: [control.port1, video.port1], renderer: [control.port2, video.port2]};
+		},
+		deliver: (ports, portId) => {
+			if (!owner.isCurrent()) return false;
+			owner.frame.postMessage(LOCAL_SCREEN_SHARE_CHANNELS.port, {portId}, ports as Array<MessagePortMain>);
+			return true;
+		},
+		watchInvalidation: (onInvalidated) => owner.watchInvalidation(() => onInvalidated()),
+	};
+}
+
 export function registerFluxerVoiceHost(): void {
 	if (controller !== null) {
 		return;
@@ -1088,9 +1121,15 @@ export function registerFluxerVoiceHost(): void {
 		clearTimeout: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>),
 		previewSurfaces: createPreviewSurfaces(),
 		cachedCapabilities: () => nativeManifest,
-		hostProcessesChanged: setStreamingPriorityVoiceHosts,
+		hostProcessesChanged: reportStreamingHosts('call'),
 	});
 	controller = host;
+	const shares = new LocalScreenShareLauncher({
+		fork: forkFluxerVoiceHost,
+		nativeAvailable: resolveFluxerVoiceNative,
+		processesChanged: reportStreamingHosts('share'),
+	});
+	localScreenShares = shares;
 	const owners = createPrivilegedRendererDocumentOwners('FluxerVoiceHost');
 	ipcMain.handle(FLUXER_VOICE_CHANNELS.requestPort, async (event): Promise<FluxerVoicePortResult> => {
 		requirePrivilegedRendererDocumentSender(event, FLUXER_VOICE_CHANNELS.requestPort);
@@ -1099,6 +1138,13 @@ export function registerFluxerVoiceHost(): void {
 		}
 		const owner = owners.capture(event, FLUXER_VOICE_CHANNELS.requestPort);
 		return host.requestPort(rendererLink(owner));
+	});
+	ipcMain.handle(LOCAL_SCREEN_SHARE_CHANNELS.request, async (event, request): Promise<LocalScreenSharePortResult> => {
+		requirePrivilegedRendererDocumentSender(event, LOCAL_SCREEN_SHARE_CHANNELS.request);
+		if (getMainWindow()?.webContents !== event.sender) {
+			return {ok: false, reason: FluxerVoicePortRefusal.NOT_MAIN_WINDOW};
+		}
+		return shares.request(localScreenShareLink(owners.capture(event, LOCAL_SCREEN_SHARE_CHANNELS.request)), request);
 	});
 	ipcMain.handle(FLUXER_VOICE_CHANNELS.prewarm, async (event): Promise<boolean> => {
 		requirePrivilegedRendererDocumentSender(event, FLUXER_VOICE_CHANNELS.prewarm);
@@ -1125,5 +1171,8 @@ export async function stopFluxerVoiceHost(): Promise<void> {
 	controller = null;
 	ipcMain.removeHandler(FLUXER_VOICE_CHANNELS.requestPort);
 	ipcMain.removeHandler(FLUXER_VOICE_CHANNELS.prewarm);
+	ipcMain.removeHandler(LOCAL_SCREEN_SHARE_CHANNELS.request);
+	localScreenShares?.stop();
+	localScreenShares = null;
 	await host.shutdown();
 }
