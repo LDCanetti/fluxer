@@ -58,7 +58,7 @@ export interface EncodeMessage extends BaseMessage {
 		codec?: VideoCodec;
 		hasPacketTrailer: boolean;
 		packetTrailer?: FrameMetadataPublishOptions;
-		nativeFramesId?: string;
+		nativeFramesFeed?: string;
 	};
 }
 
@@ -247,5 +247,5 @@ export type ScriptTransformOptions = {
 	codec?: VideoCodec;
 	hasPacketTrailer: boolean;
 	packetTrailer?: FrameMetadataPublishOptions;
-	nativeFramesId?: string;
+	nativeFramesFeed?: string;
 };

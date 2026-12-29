@@ -9,7 +9,7 @@ self.addEventListener('message', (event) => {
 
 self.onrtctransform = (event: RTCTransformEvent) => {
 	const {readable, writable, options} = event.transformer;
-	withNativeFrames(readable, (options as {nativeFramesId: string}).nativeFramesId)
+	withNativeFrames(readable, (options as {nativeFramesFeed: string}).nativeFramesFeed)
 		.pipeTo(writable)
 		.catch(() => {});
 };

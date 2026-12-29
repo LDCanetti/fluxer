@@ -7,6 +7,7 @@ import type TypedEventEmitter from 'typed-emitter';
 import type {FrameMetadata} from '../frameMetadata/types.ts';
 import {hasFrameMetadataPublishOptions} from '../frameMetadata/utils.ts';
 import {getLogger, LoggerNames, type LogLevel, onWorkerLogLevelChanged, workerLogger} from '../logger.ts';
+import {encryptedFeed} from '../nativeFrames/NativeFrames.ts';
 import {DeviceUnsupportedError} from '../room/errors.ts';
 import {EngineEvent, ParticipantEvent, RoomEvent} from '../room/events.ts';
 import type Room from '../room/Room.ts';
@@ -549,7 +550,7 @@ export class E2EEManager
 			trackId ?? track.mediaStreamID,
 			resolvedCodec,
 			isVideoTrack(track) ? (track.publishOptions?.frameMetadata ?? track.publishOptions?.packetTrailer) : undefined,
-			isVideoTrack(track) ? track.publishOptions?.nativeFrames : undefined,
+			isVideoTrack(track),
 		);
 	}
 
@@ -628,12 +629,11 @@ export class E2EEManager
 		trackId: string,
 		codec?: VideoCodec,
 		frameMetadata?: TrackPublishOptions['frameMetadata'],
-		nativeFrames?: TrackPublishOptions['nativeFrames'],
+		isVideo = false,
 	) {
 		if (!this.worker) {
 			return;
 		}
-		nativeFrames?.useWorker(this.worker);
 
 		if (!this.room?.localParticipant.identity || this.room.localParticipant.identity === '') {
 			throw TypeError('local identity needs to be known in order to set up encrypted sender');
@@ -657,6 +657,7 @@ export class E2EEManager
 			return;
 		}
 
+		const nativeFramesFeed = isVideo ? encryptedFeed(sender, this.worker) : undefined;
 		if (isScriptTransformSupportedForWorker()) {
 			this.log.info('initialize script transform');
 			const options: ScriptTransformOptions = {
@@ -666,7 +667,7 @@ export class E2EEManager
 				codec,
 				hasPacketTrailer: hasFrameMetadataPublishOptions(frameMetadata),
 				packetTrailer: frameMetadata,
-				nativeFramesId: nativeFrames?.id,
+				nativeFramesFeed,
 			};
 			sender.transform = new RTCRtpScriptTransform(this.worker, options);
 		} else {
@@ -683,7 +684,7 @@ export class E2EEManager
 					participantIdentity: this.room.localParticipant.identity,
 					hasPacketTrailer: hasFrameMetadataPublishOptions(frameMetadata),
 					packetTrailer: frameMetadata,
-					nativeFramesId: nativeFrames?.id,
+					nativeFramesFeed,
 				},
 			};
 			this.worker.postMessage(msg, [senderStreams.readable, senderStreams.writable]);

@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: 2024 LiveKit, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
+
 import {Mutex} from '@livekit/mutex';
+import {replaceSenderTrack} from '../../nativeFrames/NativeFrames.ts';
 import {getBrowser} from '../../utils/browserParser.ts';
 import DeviceManager from '../DeviceManager.ts';
 import {debounce} from '../debounce.ts';
@@ -218,7 +220,7 @@ export default abstract class LocalTrack<TrackKind extends Track.Kind = Track.Ki
 		}
 		this.muteTargetFor(previousTrack, restoredProcessedTrack).enabled = !this.isMuted;
 		if (this.sender && this.sender.transport?.state !== 'closed') {
-			await this.sender.replaceTrack(restoredProcessedTrack ?? previousTrack);
+			await replaceSenderTrack(this.sender, restoredProcessedTrack ?? previousTrack);
 		}
 		this.applyMuteState(previousTrack, restoredProcessedTrack);
 		await this.resumeUpstream();
@@ -266,7 +268,7 @@ export default abstract class LocalTrack<TrackKind extends Track.Kind = Track.Ki
 			}
 			this.muteTargetFor(newTrack, processedTrack).enabled = isUnmuting || !this.isMuted;
 			if (this.sender && this.sender.transport?.state !== 'closed') {
-				await this.sender.replaceTrack(processedTrack ?? newTrack);
+				await replaceSenderTrack(this.sender, processedTrack ?? newTrack);
 			}
 			this._mediaStreamTrack = newTrack;
 			this.applyMuteState(newTrack, processedTrack, isUnmuting);

@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 import type {FrameMetadataPublishOptions} from '../../frameMetadata/types.ts';
-import type {NativeFrames} from '../../nativeFrames/NativeFrames.ts';
 import type {AudioProcessorOptions, TrackProcessor, VideoProcessorOptions} from './processor/types.ts';
 import type {Track} from './Track.ts';
 
@@ -50,9 +49,6 @@ export interface TrackPublishOptions extends TrackPublishDefaults {
 	source?: Track.Source;
 
 	stream?: string;
-
-	/** Sends video that is already encoded in place of the track's own. */
-	nativeFrames?: NativeFrames;
 }
 
 export interface CreateLocalTracksOptions {

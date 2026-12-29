@@ -1,11 +1,13 @@
 // SPDX-FileCopyrightText: 2024 LiveKit, Inc.
 //
 // SPDX-License-Identifier: Apache-2.0
+
 import {type AudioTrackFeature, StreamState as ProtoStreamState, TrackSource, TrackType} from '@livekit/protocol';
 import {EventEmitter} from 'events';
 import type TypedEventEmitter from 'typed-emitter';
 import type {SignalClient} from '../../api/SignalClient.ts';
 import log, {getLogger, LoggerNames, type StructuredLogger} from '../../logger.ts';
+import {previewTrackOf} from '../../nativeFrames/previewTracks.ts';
 import type {NonSharedUint8Array} from '../../type-polyfills/non-shared-typed-arrays.ts';
 import {TrackEvent} from '../events.ts';
 import {summarizeStatsReport} from '../statsSummary.ts';
@@ -323,7 +325,8 @@ export abstract class Track<
 	}
 }
 
-export function attachToElement(track: MediaStreamTrack, element: HTMLMediaElement) {
+export function attachToElement(source: MediaStreamTrack, element: HTMLMediaElement) {
+	const track = previewTrackOf(source);
 	let mediaStream: MediaStream;
 	if (element.srcObject instanceof MediaStream) {
 		mediaStream = element.srcObject;
@@ -366,7 +369,7 @@ export function attachToElement(track: MediaStreamTrack, element: HTMLMediaEleme
 export function detachTrack(track: MediaStreamTrack, element: HTMLMediaElement) {
 	if (element.srcObject instanceof MediaStream) {
 		const mediaStream = element.srcObject;
-		mediaStream.removeTrack(track);
+		mediaStream.removeTrack(previewTrackOf(track));
 		if (mediaStream.getTracks().length > 0) {
 			element.srcObject = mediaStream;
 		} else {

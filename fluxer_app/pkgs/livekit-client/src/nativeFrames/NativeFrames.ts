@@ -12,7 +12,6 @@ export interface NativeFramesOptions {
 	width: number;
 	height: number;
 	maxBitrateBps: number;
-	createWorker: () => Worker;
 }
 
 interface Size {
@@ -25,11 +24,10 @@ let nextId = 0;
 /** The app side of a native share: connects the engine's port to the worker that swaps the frames. */
 export class NativeFrames {
 	readonly id = `native-${++nextId}`;
-	readonly width: number;
-	readonly height: number;
+	width: number;
+	height: number;
 	maxBitrateBps: number;
 	private worker: Worker | undefined;
-	private ownWorker: Worker | undefined;
 	private following: ReturnType<typeof setInterval> | undefined;
 	private closed = false;
 
@@ -45,24 +43,32 @@ export class NativeFrames {
 	}
 
 	/** Safe to call again when a reconnect publishes the track a second time: the port moves only once. */
-	useWorker(worker: Worker): void {
+	private useWorker(worker: Worker): void {
 		if (this.worker === worker || this.closed) return;
 		if (this.worker !== undefined) throw new Error('native frames cannot move to another worker');
 		this.worker = worker;
 		const {port, placeholder} = this.options;
-		const message: NativeFramesMessage = {kind: 'nativeFrames', data: {id: this.id, port, placeholder}};
-		worker.postMessage(message, [port, placeholder]);
+		worker.postMessage({kind: 'nativeFrames', data: {id: this.id, port, placeholder}} satisfies NativeFramesMessage, [
+			port,
+			placeholder,
+		]);
 	}
 
-	attachUnencrypted(sender: RTCRtpSender): void {
+	start(sender: RTCRtpSender, state: SenderState): void {
 		if (this.closed) return;
-		this.ownWorker ??= this.options.createWorker();
-		this.useWorker(this.ownWorker);
-		sender.transform = new RTCRtpScriptTransform(this.ownWorker, {nativeFramesId: this.id});
+		const worker = state.encryptionWorker ?? state.sharedWorker;
+		if (worker === undefined) throw new Error('this sender cannot carry native frames');
+		this.useWorker(worker);
+		this.post({kind: 'routeNativeFrames', data: {feed: state.feed, id: this.id}});
+		this.follow(sender);
 	}
 
-	follow(sender: Pick<RTCRtpSender, 'getStats'>): void {
+	unfollow(): void {
 		clearInterval(this.following);
+	}
+
+	private follow(sender: Pick<RTCRtpSender, 'getStats'>): void {
+		this.unfollow();
 		if (this.closed) return;
 		this.sendTarget(sendBitrate(undefined, this.maxBitrateBps));
 		this.following = setInterval(async () => {
@@ -76,7 +82,6 @@ export class NativeFrames {
 		clearInterval(this.following);
 		this.post({kind: 'closeNativeFrames', data: {id: this.id}});
 		this.closed = true;
-		this.ownWorker?.terminate();
 		if (this.worker === undefined) this.options.port.close();
 	}
 
@@ -108,7 +113,107 @@ function connectionLimit(stats: RTCStatsReport | undefined): number | undefined 
 	return limit;
 }
 
-export function publishedSize(options: {nativeFrames?: NativeFrames}, track: Size): Size {
-	const {nativeFrames} = options;
-	return nativeFrames ? {width: nativeFrames.width, height: nativeFrames.height} : track;
+const framesOfTracks = new WeakMap<MediaStreamTrack, NativeFrames>();
+
+/** Whatever publishes or replaces this track then sends the engine's video in its place. */
+export function setNativeFrames(placeholder: MediaStreamTrack, frames: NativeFrames): void {
+	framesOfTracks.set(placeholder, frames);
+}
+
+export function nativeFramesOf(track: MediaStreamTrack): NativeFrames | undefined {
+	return framesOfTracks.get(track);
+}
+
+export function publishedSize(track: MediaStreamTrack, size: Size): Size {
+	const frames = nativeFramesOf(track);
+	return frames ? {width: frames.width, height: frames.height} : size;
+}
+
+interface SenderState {
+	readonly feed: string;
+	encryptionWorker?: Worker;
+	/** Set once the sender has the shared worker's transform. */
+	sharedWorker?: Worker;
+	encrypted?: boolean;
+	frames?: NativeFrames;
+}
+
+const senders = new WeakMap<RTCRtpSender, SenderState>();
+let nextFeed = 0;
+
+function stateOf(sender: RTCRtpSender): SenderState {
+	let state = senders.get(sender);
+	if (state === undefined) {
+		state = {feed: `feed-${++nextFeed}`};
+		senders.set(sender, state);
+	}
+	return state;
+}
+
+/** Names the sender in the encryption worker, so that its video can be swapped at any time. */
+export function encryptedFeed(sender: RTCRtpSender, worker: Worker): string {
+	const state = stateOf(sender);
+	state.encryptionWorker = worker;
+	state.encrypted = true;
+	state.frames?.start(sender, state);
+	return state.feed;
+}
+
+let sharedWorker: (() => Worker) | undefined;
+
+/** The worker for calls without encryption. It must be the same one every time, and keep running between shares. */
+export function setSharedWorker(worker: () => Worker): void {
+	sharedWorker = worker;
+}
+
+/**
+ * For every screen share, directly after its sender is made. Chromium ignores a transform that comes any later, so a
+ * share that starts without native frames could not switch to them.
+ */
+export function prepareSender(sender: RTCRtpSender, track: MediaStreamTrack, encrypted: boolean): void {
+	const state = stateOf(sender);
+	state.encrypted = encrypted;
+	if (!encrypted && state.sharedWorker === undefined && sharedWorker !== undefined) {
+		state.sharedWorker = sharedWorker();
+		sender.transform = new RTCRtpScriptTransform(state.sharedWorker, {nativeFramesFeed: state.feed});
+	}
+	const frames = nativeFramesOf(track);
+	if (frames !== undefined) connect(sender, state, frames);
+}
+
+function connect(sender: RTCRtpSender, state: SenderState, frames: NativeFrames): void {
+	if (state.frames !== frames) state.frames?.unfollow();
+	state.frames = frames;
+	// In an encrypted call the encryption worker may still be on its way. encryptedFeed then finishes this.
+	if (!state.encrypted || state.encryptionWorker !== undefined) frames.start(sender, state);
+}
+
+/** Replaces a live sender's track. Viewers never see a placeholder, whichever way the share changes. */
+export async function replaceSenderTrack(sender: RTCRtpSender, track: MediaStreamTrack): Promise<void> {
+	const state = senders.get(sender);
+	const frames = nativeFramesOf(track);
+	if (frames !== undefined) {
+		connect(sender, stateOf(sender), frames);
+		await sender.replaceTrack(track);
+		return;
+	}
+	await sender.replaceTrack(track);
+	if (state?.frames === undefined) return;
+	state.frames.unfollow();
+	state.frames = undefined;
+	// The transform stays and passes the track's own video on: Chromium stops sending for good when it is removed.
+	const message: NativeFramesMessage = {kind: 'routeNativeFrames', data: {feed: state.feed}};
+	(state.encryptionWorker ?? state.sharedWorker)?.postMessage(message);
+	await askForKeyFrame(sender);
+}
+
+/** The first frames of the new track may have been swapped away, its key frame among them. */
+async function askForKeyFrame(sender: RTCRtpSender): Promise<void> {
+	const parameters = sender.getParameters();
+	const options = {encodingOptions: parameters.encodings.map(() => ({keyFrame: true}))};
+	const setParameters = sender.setParameters as (
+		parameters: RTCRtpSendParameters,
+		options: {encodingOptions: Array<{keyFrame: boolean}>},
+	) => Promise<void>;
+	await setParameters.call(sender, parameters, options).catch(() => {});
 }

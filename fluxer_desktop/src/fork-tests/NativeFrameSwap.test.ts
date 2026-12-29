@@ -8,15 +8,25 @@ import {
 	FrameCryptor,
 } from '../../../fluxer_app/pkgs/livekit-client/src/e2ee/worker/FrameCryptor.ts';
 import {ParticipantKeyHandler} from '../../../fluxer_app/pkgs/livekit-client/src/e2ee/worker/ParticipantKeyHandler.ts';
+import {placeholderShade} from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/NativeFrameSwap.ts';
 import {
-	NativeFrameSwap,
-	placeholderShade,
-} from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/NativeFrameSwap.ts';
-import {
+	encryptedFeed,
 	NativeFrames,
+	prepareSender,
 	publishedSize,
+	replaceSenderTrack,
 	sendBitrate,
+	setNativeFrames,
+	setSharedWorker,
 } from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/NativeFrames.ts';
+import {
+	handleNativeFramesMessage,
+	withNativeFrames,
+} from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/nativeFrameSwaps.ts';
+import {
+	previewTrackOf,
+	setPreviewTrack,
+} from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/previewTracks.ts';
 import {applyVideoStartBitrate} from '../../../fluxer_app/pkgs/livekit-client/src/room/PCTransport.ts';
 
 class FakePort {
@@ -46,6 +56,16 @@ interface FakeEncodedFrame {
 	data: ArrayBuffer;
 }
 
+vi.stubGlobal(
+	'VideoFrame',
+	class {
+		close() {}
+	},
+);
+
+let lastId = 0;
+const post = (kind: string, data: unknown) => expect(handleNativeFramesMessage({kind, data})).toBe(true);
+
 function harness() {
 	const port = new FakePort();
 	const written: Array<unknown> = [];
@@ -54,11 +74,14 @@ function harness() {
 			written.push(frame);
 		},
 	});
-	const swap = new NativeFrameSwap(port as never, placeholder as never, () => ({close() {}}) as never);
+	const swap = `swap-${++lastId}`;
+	post('nativeFrames', {id: swap, port, placeholder});
 	return {port, written, swap};
 }
 
-function sender(swap: NativeFrameSwap) {
+function sender(swap: string | undefined) {
+	const feed = `feed-${++lastId}`;
+	post('routeNativeFrames', {feed, id: swap});
 	let push: ReadableStreamDefaultController<FakeEncodedFrame> | undefined;
 	const encoded = new ReadableStream<FakeEncodedFrame>({
 		start(controller) {
@@ -66,8 +89,7 @@ function sender(swap: NativeFrameSwap) {
 		},
 	});
 	const out: Array<string> = [];
-	void swap
-		.attach(encoded as never)
+	void withNativeFrames(encoded as never, feed)
 		.pipeTo(
 			new WritableStream({
 				write(frame: FakeEncodedFrame) {
@@ -78,8 +100,9 @@ function sender(swap: NativeFrameSwap) {
 		.catch(() => {});
 	return {
 		out,
-		async placeholder(type: 'key' | 'delta' = 'delta') {
-			push?.enqueue({type, data: new TextEncoder().encode('placeholder').buffer as ArrayBuffer});
+		feed,
+		async placeholder(type: 'key' | 'delta' = 'delta', name = 'placeholder') {
+			push?.enqueue({type, data: new TextEncoder().encode(name).buffer as ArrayBuffer});
 			await vi.advanceTimersByTimeAsync(0);
 		},
 	};
@@ -268,11 +291,47 @@ describe('NativeFrameSwap', () => {
 		expect(second.out).toEqual(['c']);
 	});
 
+	it('switches a live sender from its own video to native frames, and back', async () => {
+		const {port, swap} = harness();
+		const {out, feed, placeholder} = sender(undefined);
+		await placeholder('key', 'chromium 1');
+		post('routeNativeFrames', {feed, id: swap});
+		await placeholder('delta', 'chromium 2');
+		port.frame('native', true);
+		await placeholder();
+		post('routeNativeFrames', {feed});
+		await placeholder('key', 'chromium 3');
+		expect(out).toEqual(['chromium 1', 'native', 'chromium 3']);
+	});
+
+	it('switches a live sender from one native share to another', async () => {
+		const first = harness();
+		const second = harness();
+		const {out, feed, placeholder} = sender(first.swap);
+		await placeholder('key');
+		first.port.frame('first', true);
+		await placeholder();
+		post('routeNativeFrames', {feed, id: second.swap});
+		post('closeNativeFrames', {id: first.swap});
+		await placeholder();
+		second.port.frame('second', true);
+		await placeholder();
+		expect(out).toEqual(['first', 'second']);
+	});
+
+	it('shows viewers nothing, not the placeholder, once the share is closed', async () => {
+		const {swap} = harness();
+		const {out, placeholder} = sender(swap);
+		post('closeNativeFrames', {id: swap});
+		await placeholder('key');
+		expect(out).toEqual([]);
+	});
+
 	it('passes the bitrate on, and stops everything when closed', async () => {
 		const {port, written, swap} = harness();
-		swap.setTarget(5_000_000);
+		post('nativeFramesTarget', {id: swap, bitrateBps: 5_000_000});
 		expect(port.sent).toContainEqual({kind: 'target', bitrateBps: 5_000_000});
-		swap.close();
+		post('closeNativeFrames', {id: swap});
 		expect(port.closed).toBe(true);
 		const before = written.length;
 		await vi.advanceTimersByTimeAsync(1000);
@@ -313,7 +372,14 @@ describe('encryption', () => {
 		const network = new TransformStream();
 		const seen: Array<Uint8Array> = [];
 		const wire: Array<Uint8Array> = [];
-		sending.setupTransform('encode', swap.attach(encoded as never) as never, network.writable, 'share', 'h264');
+		post('routeNativeFrames', {feed: 'encrypted', id: swap});
+		sending.setupTransform(
+			'encode',
+			withNativeFrames(encoded as never, 'encrypted') as never,
+			network.writable,
+			'share',
+			'h264',
+		);
 		const tapped = network.readable.pipeThrough(
 			new TransformStream({
 				transform(frame: {data: ArrayBuffer}, controller) {
@@ -346,7 +412,7 @@ describe('encryption', () => {
 		await vi.waitFor(() => expect(seen).toHaveLength(1));
 		expect(Buffer.from(seen[0])).toEqual(Buffer.from(picture));
 		expect(Buffer.from(wire[0]).includes(Buffer.from(picture.slice(100, 200)))).toBe(false);
-		swap.close();
+		post('closeNativeFrames', {id: swap});
 	});
 });
 
@@ -364,46 +430,143 @@ describe('publishing', () => {
 				this.terminated = true;
 			},
 		};
+		setSharedWorker(() => worker as never);
 		const frames = new NativeFrames({
 			port: port as never,
 			placeholder: placeholder as never,
 			width: 3440,
 			height: 1440,
 			maxBitrateBps: 13_000_000,
-			createWorker: () => worker as never,
 		});
 		return {frames, worker, port, placeholder};
 	};
 
+	const makeSender = () => ({
+		transform: undefined as unknown,
+		calls: [] as Array<string>,
+		getParameters: () => ({encodings: [{}]}),
+		async setParameters(_parameters: unknown, options?: {encodingOptions?: Array<{keyFrame?: boolean}>}) {
+			if (options?.encodingOptions?.[0]?.keyFrame) this.calls.push('key frame');
+		},
+		async replaceTrack(track: {name: string} | null) {
+			this.calls.push(`track ${track?.name}`);
+		},
+		getStats: async () => new Map(),
+	});
+
 	it("announces the engine's size instead of the placeholder's", () => {
 		const {frames} = make();
-		expect(publishedSize({nativeFrames: frames}, {width: 128, height: 72})).toEqual({width: 3440, height: 1440});
-		expect(publishedSize({}, {width: 1280, height: 720})).toEqual({width: 1280, height: 720});
+		const track = {};
+		expect(publishedSize(track as never, {width: 1280, height: 720})).toEqual({width: 1280, height: 720});
+		setNativeFrames(track as never, frames);
+		expect(publishedSize(track as never, {width: 128, height: 72})).toEqual({width: 3440, height: 1440});
 		frames.close();
 	});
 
 	it('hands its port to the worker once, also when the track is published again', () => {
 		const {frames, worker, port, placeholder} = make();
-		frames.useWorker(worker as never);
-		frames.useWorker(worker as never);
-		expect(worker.posted).toHaveLength(1);
-		expect(worker.posted[0].message.kind).toBe('nativeFrames');
+		const track = {};
+		setNativeFrames(track as never, frames);
+		const feeds = [makeSender(), makeSender()].map((rtpSender) => {
+			const feed = encryptedFeed(rtpSender as never, worker as never);
+			prepareSender(rtpSender as never, track as never, true);
+			return feed;
+		});
+		const kinds = worker.posted.map(({message}) => message.kind);
+		expect(kinds.filter((kind) => kind === 'nativeFrames')).toHaveLength(1);
 		expect(worker.posted[0].transfer).toEqual([port, placeholder]);
+		const routes = worker.posted.filter(({message}) => message.kind === 'routeNativeFrames');
+		expect(routes.map(({message}) => message.data)).toEqual(feeds.map((feed) => ({feed, id: frames.id})));
 		frames.close();
 		expect(worker.posted.at(-1)?.message.kind).toBe('closeNativeFrames');
 		expect(worker.terminated).toBe(false);
 	});
 
-	it('ends the worker it made itself', () => {
+	it('waits for the encryption worker when the sender is published first', () => {
+		const {frames, worker} = make();
+		const track = {};
+		setNativeFrames(track as never, frames);
+		const rtpSender = makeSender();
+		prepareSender(rtpSender as never, track as never, true);
+		expect(rtpSender.transform).toBeUndefined();
+		const feed = encryptedFeed(rtpSender as never, worker as never);
+		expect(worker.posted.map(({message}) => message)).toContainEqual({
+			kind: 'routeNativeFrames',
+			data: {feed, id: frames.id},
+		});
+		frames.close();
+	});
+
+	it('uses the shared worker when the call is not encrypted, and leaves it running', () => {
 		const {frames, worker} = make();
 		class FakeTransform {}
 		vi.stubGlobal('RTCRtpScriptTransform', FakeTransform);
-		const rtpSender = {} as {transform?: unknown};
-		frames.attachUnencrypted(rtpSender as never);
+		const track = {};
+		setNativeFrames(track as never, frames);
+		const rtpSender = makeSender();
+		prepareSender(rtpSender as never, track as never, false);
 		expect(rtpSender.transform).toBeInstanceOf(FakeTransform);
 		frames.close();
-		expect(worker.terminated).toBe(true);
-		vi.unstubAllGlobals();
+		expect(worker.posted.at(-1)?.message.kind).toBe('closeNativeFrames');
+		expect(worker.terminated).toBe(false);
+	});
+
+	it('refuses to switch a sender that was made without a transform, instead of showing the placeholder', async () => {
+		const {frames} = make();
+		const native = {name: 'native'};
+		setNativeFrames(native as never, frames);
+		const rtpSender = makeSender();
+		await expect(replaceSenderTrack(rtpSender as never, native as never)).rejects.toThrow('cannot carry native frames');
+		expect(rtpSender.calls).toEqual([]);
+		frames.close();
+	});
+
+	it('leaves ordinary tracks alone', async () => {
+		const rtpSender = makeSender();
+		await replaceSenderTrack(rtpSender as never, {name: 'camera'} as never);
+		expect(rtpSender.transform).toBeUndefined();
+		expect(rtpSender.calls).toEqual(['track camera']);
+	});
+
+	it.each([true, false])(
+		'never shows the placeholder when a live share switches (encrypted: %s)',
+		async (encrypted) => {
+			const {frames, worker} = make();
+			vi.stubGlobal('RTCRtpScriptTransform', class {});
+			const rtpSender = makeSender();
+			// It starts as an ordinary share, because Chromium ignores a transform that comes later.
+			prepareSender(rtpSender as never, {name: 'chromium'} as never, encrypted);
+			if (encrypted) encryptedFeed(rtpSender as never, worker as never);
+			const native = {name: 'native'};
+			setNativeFrames(native as never, frames);
+			const routed = () =>
+				worker.posted.findLast(({message}) => message.kind === 'routeNativeFrames')?.message.data.id === frames.id;
+			const seen: Array<string> = [];
+			rtpSender.replaceTrack = async (track) => {
+				seen.push(`${track?.name} ${routed()}`);
+			};
+			await replaceSenderTrack(rtpSender as never, native as never);
+			await replaceSenderTrack(rtpSender as never, {name: 'chromium'} as never);
+			// Native frames are in place before the placeholder arrives, and stay until it has left.
+			expect(seen).toEqual(['native true', 'chromium true']);
+			expect(routed()).toBe(false);
+			expect(rtpSender.calls).toEqual(['key frame']);
+			// Chromium stops sending for good when a transform is removed.
+			const {transform} = rtpSender;
+			expect(transform === undefined).toBe(encrypted);
+			await replaceSenderTrack(rtpSender as never, native as never);
+			expect(rtpSender.transform).toBe(transform);
+			expect(routed()).toBe(true);
+			frames.close();
+		},
+	);
+
+	it('shows the sharer the preview instead of the placeholder', () => {
+		const placeholder = {};
+		const preview = {};
+		expect(previewTrackOf(placeholder as never)).toBe(placeholder);
+		setPreviewTrack(placeholder as never, preview as never);
+		expect(previewTrackOf(placeholder as never)).toBe(preview);
 	});
 
 	it('follows the connection: 4 Mbps at first, then 80% of its limit up to the chosen bitrate', () => {
@@ -433,13 +596,17 @@ describe('publishing', () => {
 	it('sends the new bitrate to the worker every 200 ms', async () => {
 		vi.useFakeTimers();
 		const {frames, worker} = make();
-		frames.useWorker(worker as never);
+		const track = {};
+		setNativeFrames(track as never, frames);
+		const rtpSender = makeSender();
+		encryptedFeed(rtpSender as never, worker as never);
 		const stats = new Map<string, unknown>([
 			['pair', {type: 'candidate-pair', id: 'pair', availableOutgoingBitrate: 10_000_000}],
 			['old', {type: 'candidate-pair', id: 'old', availableOutgoingBitrate: 1}],
 			['transport', {type: 'transport', id: 'transport', selectedCandidatePairId: 'pair'}],
 		]);
-		frames.follow({getStats: async () => stats} as never);
+		rtpSender.getStats = async () => stats;
+		prepareSender(rtpSender as never, track as never, true);
 		await vi.advanceTimersByTimeAsync(250);
 		expect(worker.posted.at(-1)?.message).toMatchObject({kind: 'nativeFramesTarget', data: {bitrateBps: 8_000_000}});
 		frames.close();

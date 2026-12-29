@@ -26,7 +26,6 @@ export class NativeFrameSwap {
 	private readonly writer: WritableStreamDefaultWriter<VideoFrame>;
 	private readonly keepAlive: ReturnType<typeof setInterval>;
 	private extra: ReturnType<typeof setTimeout> | undefined;
-	private sender = 0;
 	private needsKey = true;
 	private keyAskedAt: number | undefined;
 	private live = false;
@@ -38,7 +37,6 @@ export class NativeFrameSwap {
 	constructor(
 		private readonly port: MessagePort,
 		placeholder: WritableStream<VideoFrame>,
-		private readonly makeFrame: () => VideoFrame = makePlaceholder,
 	) {
 		this.writer = placeholder.getWriter();
 		this.writer.closed.catch(() => {});
@@ -46,17 +44,9 @@ export class NativeFrameSwap {
 		this.keepAlive = setInterval(() => this.onKeepAlive(), KEEP_ALIVE_MS);
 	}
 
-	/** Called again after a reconnect. The newest sender gets the video, and any older one gets nothing. */
-	attach(encoded: ReadableStream<RTCEncodedVideoFrame>): ReadableStream<RTCEncodedVideoFrame> {
-		const sender = ++this.sender;
+	/** The next frame goes to a different sender, so its viewers need a key frame first. */
+	restart(): void {
 		this.live = false;
-		return encoded.pipeThrough(
-			new TransformStream<RTCEncodedVideoFrame, RTCEncodedVideoFrame>({
-				transform: (frame, controller) => {
-					if (sender === this.sender && !this.closed && this.fill(frame)) controller.enqueue(frame);
-				},
-			}),
-		);
 	}
 
 	setTarget(bitrateBps: number): void {
@@ -74,7 +64,9 @@ export class NativeFrameSwap {
 		this.writer.close().catch(() => {});
 	}
 
-	private fill(placeholder: RTCEncodedVideoFrame): boolean {
+	/** Returns false when there is nothing to send in place of this frame. */
+	fill(placeholder: RTCEncodedVideoFrame): boolean {
+		if (this.closed) return false;
 		this.lastSentAt = performance.now();
 		if (!this.live || this.paused) {
 			this.resume();
@@ -151,7 +143,7 @@ export class NativeFrameSwap {
 
 	private writePlaceholder(): void {
 		this.lastPlaceholderAt = performance.now();
-		const frame = this.makeFrame();
+		const frame = makePlaceholder();
 		this.writer.write(frame).catch(() => frame.close());
 	}
 

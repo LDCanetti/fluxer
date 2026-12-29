@@ -2,9 +2,9 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 import {workerLogger} from '../../logger.ts';
+import {handleNativeFramesMessage, withNativeFrames} from '../../nativeFrames/nativeFrameSwaps.ts';
 import type {VideoCodec} from '../../room/track/options.ts';
 import type {NonSharedUint8Array} from '../../type-polyfills/non-shared-typed-arrays.ts';
-import {handleNativeFramesMessage, withNativeFrames} from '../../nativeFrames/nativeFrameSwaps.ts';
 import {AsyncQueue} from '../../utils/AsyncQueue.ts';
 import {KEY_PROVIDER_DEFAULTS} from '../constants.ts';
 import {CryptorErrorReason} from '../errors.ts';
@@ -90,7 +90,7 @@ self.addEventListener('message', (ev) => {
 				pubCryptor.setHasFrameMetadata(data.hasPacketTrailer);
 				pubCryptor.setupTransform(
 					kind,
-					withNativeFrames(data.readableStream, data.nativeFramesId),
+					withNativeFrames(data.readableStream, data.nativeFramesFeed),
 					data.writableStream,
 					data.trackId,
 					data.codec,
@@ -370,7 +370,7 @@ if (self.RTCTransformEvent) {
 			workerLogger.debug('onrtctransform setup', {participantIdentity, trackId, codec});
 			cryptor.setupTransform(
 				kind,
-				withNativeFrames(transformer.readable, options.nativeFramesId),
+				withNativeFrames(transformer.readable, options.nativeFramesFeed),
 				transformer.writable,
 				trackId,
 				codec,
