@@ -58,6 +58,7 @@ try {
 module.exports = {
 	FluxerVoiceNative: binding ? binding.FluxerVoiceNative : null,
 	FluxerVoiceSurfaceReceiver: binding ? binding.FluxerVoiceSurfaceReceiver : null,
+	LocalScreenShare: binding ? binding.LocalScreenShare : null,
 	moveProof: binding ? binding.moveProof : null,
 	discardPreviewHandle: binding ? binding.discardPreviewHandle : null,
 	discardRemotePreviewHandle: binding ? binding.discardRemotePreviewHandle : null,

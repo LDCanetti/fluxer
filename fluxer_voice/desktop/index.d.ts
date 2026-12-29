@@ -168,3 +168,52 @@ export declare const moveProof: ((resumeCredential: Uint8Array, moveId: string) 
 export declare const discardPreviewHandle: ((ntHandle: number) => void) | null;
 export declare const discardRemotePreviewHandle: ((endpoint: string, ntHandle: number) => void) | null;
 export declare const loadError: Error | null;
+
+export interface LocalShareTarget {
+	fps: number;
+	bitrateBps: number;
+	maxWidth: number;
+	maxHeight: number;
+}
+
+export interface LocalShareRequest extends LocalShareTarget {
+	sourceId: string;
+	cursor: 'always' | 'never' | 'auto';
+}
+
+export interface LocalShareFrame {
+	data: Uint8Array;
+	key: boolean;
+	timestampUs: number;
+	width: number;
+	height: number;
+}
+
+export interface LocalShareNotice {
+	kind: 'started' | 'failed' | 'ended';
+	detail?: string | null;
+}
+
+export interface LocalShareStats {
+	encoder: string;
+	hardware: boolean;
+	fps: number;
+	offeredFps: number;
+	encodeMs: number;
+	width: number;
+	height: number;
+}
+
+export class LocalScreenShare {
+	constructor(
+		request: LocalShareRequest,
+		onFrame: (frame: LocalShareFrame) => void,
+		onNotice: (notice: LocalShareNotice) => void,
+	);
+	setTarget(bitrateBps: number): void;
+	requestKeyFrame(): void;
+	setPaused(paused: boolean): void;
+	retarget(target: LocalShareTarget): void;
+	stats(): LocalShareStats | null;
+	stop(): void;
+}

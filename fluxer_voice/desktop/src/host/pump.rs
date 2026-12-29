@@ -1992,6 +1992,7 @@ impl Pump {
             restore_token: start.restore_token.clone(),
             cursor: start.cursor,
             encoder_mode: start.encoder_mode,
+            local_share: false,
         }
     }
 

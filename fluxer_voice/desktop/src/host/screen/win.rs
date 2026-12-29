@@ -155,6 +155,7 @@ fn capture_request(request: &ScreenRequest, encoder: Option<Backend>) -> ScreenC
         max_height: request.max_size.map(|(_, height)| height),
         capture_cursor: cursor_visible(request.cursor, &request.source_id),
         request_borderless: true,
+        local_share: request.local_share,
         encoder,
     }
 }
@@ -200,6 +201,10 @@ impl CaptureBackend for WindowsCapture {
             lease,
             readback: Arc::clone(&self.readback),
         })
+    }
+
+    fn frames_offered(&self) -> Option<u64> {
+        Some(self.capture.frames_arrived())
     }
 
     fn gpu_scheduling(&self) -> GpuSchedulingReport {

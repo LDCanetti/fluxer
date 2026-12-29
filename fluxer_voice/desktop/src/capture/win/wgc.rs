@@ -22,7 +22,10 @@ use crate::capture::window_match::{
 use crate::rt::{
     LazyRealtimePriorityGuard, PriorityAcquireOutcome, PriorityOutcomeProbe, PriorityProfile,
 };
-use crate::video::format::{FramePacer, fit_requested_output_size, screen_source_update_interval};
+use crate::video::format::{
+    FramePacer, fit_requested_output_size, local_share_update_interval,
+    screen_source_update_interval,
+};
 use crate::video::gpu_scheduling::d3d11_encoder_input;
 use crate::video::hw_probe::Backend;
 use crate::video::lease::{PixelFormat, VideoPreparation};
@@ -92,6 +95,7 @@ impl WgcTerminalOutcome {
 pub(super) struct WgcOptions {
     pub capture_cursor: bool,
     pub request_borderless: bool,
+    pub local_share: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -668,6 +672,10 @@ impl WgcRuntime {
                 .gate
                 .emit(CaptureEventKind::FramesResumed, "WGC frames resumed"),
         };
+    }
+
+    pub(super) fn arrived_count(&self) -> u64 {
+        self.frame_arrival_sequence.load(Ordering::Acquire)
     }
 
     pub(super) fn frame_count(&self) -> u64 {
@@ -1637,7 +1645,11 @@ fn apply_session_options(
         borderless_consent: BorderlessConsent::NotRequested,
     };
     if api::min_update_interval_present() {
-        let source_interval = screen_source_update_interval(runtime.frame_interval);
+        let source_interval = if runtime.options.local_share {
+            local_share_update_interval(runtime.frame_interval)
+        } else {
+            screen_source_update_interval(runtime.frame_interval)
+        };
         let ticks = source_interval.as_nanos() / u128::from(TIME_SPAN_TICK_NANOS);
         let ticks = i64::try_from(ticks.max(1)).unwrap_or(i64::MAX);
         match session.SetMinUpdateInterval(TimeSpan { Duration: ticks }) {

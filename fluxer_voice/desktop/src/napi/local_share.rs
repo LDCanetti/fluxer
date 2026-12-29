@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use napi::bindgen_prelude::{Function, Result, Status, Uint8Array, Unknown};
+use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
+use napi_derive::napi;
+
+use crate::host::local_share::{
+    LocalShare, LocalShareFrame, LocalShareNotice, LocalShareRequest, LocalShareSink,
+    LocalShareTarget,
+};
+use crate::host::protocol::ScreenCursor;
+use crate::host::screen::{HardwareFirst, PlatformCapture};
+use crate::video::hw_probe::start_hardware_probe;
+
+/// Half a second at 60 fps. A reader further behind than this gets a gap and a key frame instead of old video.
+const FRAMES_QUEUED_MAX: usize = 30;
+
+#[napi(object)]
+pub struct LocalScreenShareRequest {
+    pub source_id: String,
+    pub fps: u32,
+    pub bitrate_bps: u32,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub cursor: ScreenCursor,
+}
+
+#[napi(object)]
+pub struct LocalScreenShareTarget {
+    pub fps: u32,
+    pub bitrate_bps: u32,
+    pub max_width: u32,
+    pub max_height: u32,
+}
+
+#[napi(object, object_from_js = false)]
+pub struct LocalScreenShareFrame {
+    pub data: Uint8Array,
+    pub key: bool,
+    pub timestamp_us: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[napi(object, object_from_js = false)]
+pub struct LocalScreenShareNotice {
+    pub kind: String,
+    pub detail: Option<String>,
+}
+
+#[napi(object, object_from_js = false)]
+pub struct LocalScreenShareStats {
+    pub encoder: String,
+    pub hardware: bool,
+    pub fps: f64,
+    pub offered_fps: f64,
+    pub encode_ms: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+type FrameCallback = ThreadsafeFunction<
+    LocalShareFrame,
+    Unknown<'static>,
+    LocalScreenShareFrame,
+    Status,
+    false,
+    true,
+    0,
+>;
+type NoticeCallback = ThreadsafeFunction<
+    LocalShareNotice,
+    Unknown<'static>,
+    LocalScreenShareNotice,
+    Status,
+    false,
+    true,
+    0,
+>;
+
+struct JsSink {
+    on_frame: FrameCallback,
+    on_notice: NoticeCallback,
+    queued: Arc<AtomicUsize>,
+}
+
+impl LocalShareSink for JsSink {
+    fn frame(&self, frame: LocalShareFrame) -> bool {
+        if self.queued.load(Ordering::Acquire) >= FRAMES_QUEUED_MAX {
+            return false;
+        }
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        let taken = self
+            .on_frame
+            .call(frame, ThreadsafeFunctionCallMode::NonBlocking)
+            == Status::Ok;
+        if !taken {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        }
+        taken
+    }
+
+    fn notice(&self, notice: LocalShareNotice) {
+        self.on_notice
+            .call(notice, ThreadsafeFunctionCallMode::NonBlocking);
+    }
+}
+
+fn frame_to_js(frame: LocalShareFrame) -> LocalScreenShareFrame {
+    LocalScreenShareFrame {
+        data: Uint8Array::from(frame.data),
+        key: frame.keyframe,
+        timestamp_us: frame.timestamp_us as f64,
+        width: frame.width,
+        height: frame.height,
+    }
+}
+
+fn notice_to_js(notice: LocalShareNotice) -> LocalScreenShareNotice {
+    let (kind, detail) = match notice {
+        LocalShareNotice::Started => ("started", None),
+        LocalShareNotice::Failed { detail } => ("failed", Some(detail)),
+        LocalShareNotice::Ended => ("ended", None),
+    };
+    LocalScreenShareNotice {
+        kind: kind.to_owned(),
+        detail,
+    }
+}
+
+fn share_error(error: &std::io::Error) -> napi::Error {
+    napi::Error::from_reason(error.to_string())
+}
+
+#[napi]
+pub struct LocalScreenShare {
+    share: LocalShare,
+}
+
+#[napi]
+impl LocalScreenShare {
+    #[napi(constructor)]
+    pub fn new(
+        request: LocalScreenShareRequest,
+        on_frame: Function<'_, LocalScreenShareFrame, Unknown<'static>>,
+        on_notice: Function<'_, LocalScreenShareNotice, Unknown<'static>>,
+    ) -> Result<Self> {
+        start_hardware_probe();
+        let queued = Arc::new(AtomicUsize::new(0));
+        let delivered = Arc::clone(&queued);
+        let on_frame: FrameCallback = on_frame
+            .build_threadsafe_function::<LocalShareFrame>()
+            .weak::<true>()
+            .build_callback(move |context| {
+                delivered.fetch_sub(1, Ordering::AcqRel);
+                Ok(frame_to_js(context.value))
+            })?;
+        let on_notice: NoticeCallback = on_notice
+            .build_threadsafe_function::<LocalShareNotice>()
+            .weak::<true>()
+            .build_callback(|context| Ok(notice_to_js(context.value)))?;
+        let share = LocalShare::spawn::<PlatformCapture>(
+            LocalShareRequest {
+                source_id: request.source_id,
+                target: LocalShareTarget {
+                    frame_rate: request.fps,
+                    bitrate_bps: request.bitrate_bps,
+                    max_width: request.max_width,
+                    max_height: request.max_height,
+                },
+                cursor: request.cursor,
+            },
+            Box::new(|| Box::new(HardwareFirst::default())),
+            Arc::new(JsSink {
+                on_frame,
+                on_notice,
+                queued,
+            }),
+        )
+        .map_err(|error| share_error(&error))?;
+        Ok(Self { share })
+    }
+
+    #[napi]
+    pub fn set_target(&mut self, bitrate_bps: u32) {
+        self.share.set_target(bitrate_bps);
+    }
+
+    #[napi]
+    pub fn request_key_frame(&self) {
+        self.share.request_key_frame();
+    }
+
+    #[napi]
+    pub fn set_paused(&mut self, paused: bool) {
+        self.share.set_paused(paused);
+    }
+
+    #[napi]
+    pub fn retarget(&mut self, target: LocalScreenShareTarget) -> Result<()> {
+        self.share
+            .retarget(LocalShareTarget {
+                frame_rate: target.fps,
+                bitrate_bps: target.bitrate_bps,
+                max_width: target.max_width,
+                max_height: target.max_height,
+            })
+            .map_err(|error| share_error(&error))
+    }
+
+    #[napi]
+    #[must_use]
+    pub fn stats(&self) -> Option<LocalScreenShareStats> {
+        self.share.stats().map(|stats| LocalScreenShareStats {
+            encoder: stats.encoder.to_owned(),
+            hardware: stats.hardware,
+            fps: stats.fps,
+            offered_fps: stats.offered_fps,
+            encode_ms: stats.encode_ms,
+            width: stats.width,
+            height: stats.height,
+        })
+    }
+
+    #[napi]
+    pub fn stop(&mut self) {
+        self.share.stop();
+    }
+}

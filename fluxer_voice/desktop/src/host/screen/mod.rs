@@ -84,6 +84,8 @@ pub struct ScreenRequest {
     pub restore_token: Option<RestoreToken>,
     pub cursor: ScreenCursor,
     pub encoder_mode: EncoderMode,
+    /// Sent outside this engine's own connection: the app decides what to lower, and Windows is asked for fewer frames.
+    pub local_share: bool,
 }
 
 #[must_use]
@@ -199,6 +201,7 @@ pub struct ScreenEncodeStats {
     pub fps_requested: u32,
     pub fps_encoding: u32,
     pub fps_achieved: f64,
+    pub fps_offered: f64,
     pub encoder: &'static str,
     pub codec: VideoRtpCodec,
     pub path: EncodePath,
@@ -236,6 +239,25 @@ impl AchievedRate {
         self.window_start_us = Some(now_us);
         self.frames = 0;
         true
+    }
+}
+
+/// Frames the source had, before any were left out to keep the requested rate.
+#[derive(Debug, Default)]
+struct OfferedRate {
+    last: Option<(u64, u64)>,
+    rate: f64,
+}
+
+impl OfferedRate {
+    fn update(&mut self, offered: u64, now_us: u64) {
+        if let Some((count, at_us)) = self.last
+            && now_us > at_us
+        {
+            let frames = offered.saturating_sub(count);
+            self.rate = frames as f64 * 1_000_000.0 / (now_us - at_us) as f64;
+        }
+        self.last = Some((offered, now_us));
     }
 }
 
@@ -351,6 +373,10 @@ pub trait CaptureBackend: Send + Sized + 'static {
     fn next_frame(&self, timeout: Duration) -> Option<Self::Frame>;
 
     fn gpu_feedback(&self, _feedback: DmabufFeedback) {}
+
+    fn frames_offered(&self) -> Option<u64> {
+        None
+    }
 
     fn gpu_scheduling(&self) -> GpuSchedulingReport {
         GpuSchedulingReport::default()
@@ -492,6 +518,10 @@ impl ScreenShared {
         if dropped > 0 {
             self.encoder_drops.fetch_add(dropped, Ordering::AcqRel);
         }
+    }
+
+    pub fn request_keyframe(&self) {
+        self.keyframe.store(true, Ordering::Release);
     }
 
     pub fn set_send_pressure(&self, steps: u8) {
@@ -636,7 +666,7 @@ impl ScreenSession {
     }
 
     pub fn request_keyframe(&self) {
-        self.shared.keyframe.store(true, Ordering::Release);
+        self.shared.request_keyframe();
     }
 
     pub fn set_send_pressure(&self, steps: u8) {
@@ -737,6 +767,7 @@ pub struct Session<B: CaptureBackend> {
     held: Option<Held<B::Frame>>,
     snapshotter: ScreenSnapshotter,
     achieved: AchievedRate,
+    offered: OfferedRate,
     failures: Vec<EncodeFailure>,
     last_failure: Option<String>,
     skipped: u32,
@@ -780,6 +811,7 @@ impl<B: CaptureBackend> Session<B> {
             held: None,
             snapshotter: ScreenSnapshotter::new(),
             achieved: AchievedRate::default(),
+            offered: OfferedRate::default(),
             failures: Vec::with_capacity(ENCODE_FAILURES_TRACKED_MAX),
             last_failure: None,
             skipped: 0,
@@ -836,7 +868,15 @@ impl<B: CaptureBackend> Session<B> {
             Some(frame) => self.on_frame(frame, now),
             None => self.on_idle(now),
         }
-        if self.achieved.roll(self.clock.now_us()) {
+        let now = self.clock.now_us();
+        if self.achieved.roll(now) {
+            if let Some(offered) = self
+                .running
+                .as_ref()
+                .and_then(|running| running.backend.frames_offered())
+            {
+                self.offered.update(offered, now);
+            }
             self.publish_stats();
         }
     }
@@ -879,6 +919,7 @@ impl<B: CaptureBackend> Session<B> {
                 fps_requested: self.request.frame_rate,
                 fps_encoding: settings.frame_rate,
                 fps_achieved: self.achieved.rate,
+                fps_offered: self.offered.rate,
                 encoder: encoder.name(),
                 codec: settings.codec,
                 path: encoder.path(),
@@ -1390,7 +1431,9 @@ impl<B: CaptureBackend> Session<B> {
             height: settings.height,
             frame_rate: settings.frame_rate,
         };
-        if let Some(adaptation) = self.step_down.record_bandwidth(now_us, target, format) {
+        if !self.request.local_share
+            && let Some(adaptation) = self.step_down.record_bandwidth(now_us, target, format)
+        {
             self.adapt(adaptation);
         }
         let encoder = self.encoder.as_mut().expect("an encoder is open");
@@ -1537,7 +1580,9 @@ impl<B: CaptureBackend> Session<B> {
             };
             let latency = done_us.saturating_sub(at_us.max(call_started_us));
             self.shared.count_encoded(latency);
-            if let Some(adaptation) = self.step_down.record(done_us, latency, format) {
+            if !self.request.local_share
+                && let Some(adaptation) = self.step_down.record(done_us, latency, format)
+            {
                 self.adapt(adaptation);
             }
         }

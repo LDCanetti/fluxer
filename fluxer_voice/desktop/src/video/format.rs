@@ -48,6 +48,12 @@ pub fn screen_source_update_interval(frame_interval: Duration) -> Duration {
     frame_interval / SOURCE_UPDATE_INTERVAL_DIVISOR
 }
 
+/// Asks for slightly more frames than are sent: a quarter interval costs the game several more copies per sent frame.
+pub fn local_share_update_interval(frame_interval: Duration) -> Duration {
+    assert!(!frame_interval.is_zero());
+    frame_interval * 9 / 10
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FramePacer {
     interval_ns: u64,

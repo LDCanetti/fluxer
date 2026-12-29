@@ -36,6 +36,7 @@ pub struct ScreenCaptureRequest {
     pub max_height: Option<u32>,
     pub capture_cursor: bool,
     pub request_borderless: bool,
+    pub local_share: bool,
     pub encoder: Option<Backend>,
 }
 
@@ -127,6 +128,7 @@ impl WindowsScreenCapture {
             options: wgc::WgcOptions {
                 capture_cursor: request.capture_cursor,
                 request_borderless: request.request_borderless,
+                local_share: request.local_share,
             },
             requested_width: request.max_width,
             requested_height: request.max_height,
@@ -179,6 +181,10 @@ impl WindowsScreenCapture {
         self.worker
             .as_ref()
             .is_some_and(|worker| !worker.is_finished())
+    }
+
+    pub fn frames_arrived(&self) -> u64 {
+        self.runtime.arrived_count()
     }
 
     pub fn diagnostics(&self) -> CaptureDiagnostics {
