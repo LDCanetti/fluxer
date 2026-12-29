@@ -18,6 +18,11 @@ name = "probe_encoders"
 path = "src/bin/probe_encoders.rs"
 required-features = ["node-host"]
 
+[[bin]]
+name = "spike_capture"
+path = "src/bin/spike_capture.rs"
+required-features = ["node-host"]
+
 [features]
 default = ["node-host"]
 node-host = [

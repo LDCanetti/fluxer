@@ -1,0 +1,125 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+name: spike native capture
+
+on:
+  push:
+    branches:
+      - native-capture-livekit
+    paths:
+      - fluxer_voice/desktop/**
+      - .github/workflows/spike-native-capture.yaml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: spike-native-capture-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_INCREMENTAL: "0"
+  TARGET: x86_64-pc-windows-msvc
+  ARCH: x64
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: source
+          persist-credentials: false
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt
+
+      - name: Check formatting
+        working-directory: source/fluxer_voice/desktop
+        run: cargo fmt -p fluxer-voice-desktop -- --check || echo "::warning::formatting differs"
+
+      - name: Shorten Windows paths
+        working-directory: ${{ github.workspace }}/source
+        env:
+          SUBST_TARGET: ${{ github.workspace }}/source
+        run: >-
+          cargo run --locked --quiet --manifest-path tools/ci/Cargo.toml -- build-desktop
+          --step windows_paths
+
+      - name: Cache cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: spike-cargo-registry-${{ hashFiles('source/Cargo.lock') }}
+
+      - name: Restore FFmpeg and OpenSSL
+        id: native-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: source/target/native-cache
+          key: spike-native-${{ hashFiles('source/fluxer_voice/desktop/third-party/build-ffmpeg.sh', 'source/fluxer_voice/desktop/third-party/tarballs.lock', 'source/fluxer_voice/desktop/third-party/check-ffmpeg.c', 'source/fluxer_voice/dave/src/link_lines.rs') }}
+
+      - name: Set up MSVC env
+        uses: TheMrMilchmann/setup-msvc-dev@b01428496a7be6ea8716337c299ffccc9fadc0c8
+        with:
+          arch: amd64
+
+      - name: Install MSYS2 build tools
+        working-directory: ${{ env.WORKDIR }}/
+        run: >-
+          cargo run --locked --quiet --manifest-path tools/ci/Cargo.toml -- build-desktop
+          --step install_msys2_build_tools_windows
+
+      - name: Build static FFmpeg and OpenSSL
+        shell: pwsh
+        working-directory: ${{ env.WORKDIR }}/
+        env:
+          MSYSTEM: MSYS
+          MSYS2_PATH_TYPE: inherit
+          CHERE_INVOKING: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $output = & 'C:\msys64\usr\bin\bash.exe' --login fluxer_voice/desktop/third-party/build-ffmpeg.sh $env:TARGET
+          if ($LASTEXITCODE -ne 0) { throw "build-ffmpeg.sh failed with exit code $LASTEXITCODE" }
+          $output | Set-Content -Path native-deps.txt
+          $output | ForEach-Object { Write-Host $_ }
+
+      - name: Save FFmpeg and OpenSSL
+        if: steps.native-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: source/target/native-cache
+          key: ${{ steps.native-cache.outputs.cache-primary-key }}
+
+      - name: Build the measuring tool and the addon
+        working-directory: ${{ env.WORKDIR }}/
+        run: |
+          set -euo pipefail
+          export FFMPEG_DIR=$(sed -n 's/^FFMPEG_DIR=//p' native-deps.txt | tr -d '\r')
+          export OPENSSL_ROOT_DIR=$(sed -n 's/^OPENSSL_ROOT_DIR=//p' native-deps.txt | tr -d '\r')
+          export OPENSSL_STATIC=1
+          [ -n "$FFMPEG_DIR" ] && [ -n "$OPENSSL_ROOT_DIR" ]
+          cargo build -p fluxer-voice-desktop --release --locked --target "$TARGET" --lib --bin spike_capture --bin probe_encoders
+          mkdir -p spike-out
+          cp "target/$TARGET/release/fluxer_voice_desktop.dll" spike-out/fluxer-voice.win32-x64-msvc.node
+          cp "target/$TARGET/release/spike_capture.exe" "target/$TARGET/release/probe_encoders.exe" spike-out/
+          ls -l spike-out
+
+      - name: Upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: spike-native-capture
+          path: source/spike-out
+          if-no-files-found: error
+          retention-days: 14
