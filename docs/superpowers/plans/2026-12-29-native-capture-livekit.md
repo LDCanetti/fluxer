@@ -4,7 +4,7 @@
 
 **Goal:** On Windows, screen shares on LiveKit calls are captured and encoded by Fluxer's native engine instead of Chromium, and Fluxer suggests a lower resolution when the PC can't keep up.
 
-**Architecture:** The engine captures and encodes in Fluxer's existing voice host process and sends finished H.264 frames over a message port to a worker in the app window. LiveKit publishes a 320x180 placeholder track. The worker swaps each placeholder frame for an engine frame before encryption. The app's existing native share path (`NativeScreenShareFactory`, now used only on Fluxer's own voice servers) starts, switches, stops and falls back.
+**Architecture:** The engine captures and encodes in Fluxer's existing voice host process and sends finished H.264 frames over a message port to a worker in the app window. LiveKit publishes a 128x72 placeholder track. The worker swaps each placeholder frame for an engine frame before encryption. The app's existing native share path (`NativeScreenShareFactory`, now used only on Fluxer's own voice servers) starts, switches, stops and falls back.
 
 **Tech Stack:** Rust, napi-rs, Windows Graphics Capture, NVENC/AMF/QSV through FFmpeg, Electron 44, TypeScript, the vendored `livekit-client` 2.22.3.
 
@@ -140,13 +140,13 @@ type ToEngine = {kind: 'keyFrame'} | {kind: 'paused'; paused: boolean} | {kind: 
   - `asks the engine for a key frame when the placeholder makes one`
   - `skips to the next key frame when more than 4 frames wait`
   - `pauses the engine after 500 ms without placeholder frames, and resumes with a key frame`
-  - `drops the placeholder frame when no engine frame is ready` (a 320x180 picture must never reach viewers)
+  - `drops the placeholder frame when no engine frame is ready` (a placeholder picture must never reach viewers)
 - [ ] **Step 2: Run them:** `pnpm exec vitest run src/fork-tests/NativeFrameSwap` from `fluxer_desktop`. Expected: FAIL.
-- [ ] **Step 3: Implement `NativeFrameSwap`.** It writes one 320x180 frame to `placeholder` for each engine frame.
+- [ ] **Step 3: Implement `NativeFrameSwap`.** It writes one 128x72 frame to `placeholder` for each engine frame, and an extra one while more than one engine frame is waiting.
 - [ ] **Step 4: Connect it.** With encryption, pipe `readable` through `transform` before `cryptor.setupTransform`, so swapped frames are what gets encrypted. Without encryption, use `nativeFrames.worker.ts`.
 - [ ] **Step 5: Encryption test** in the same test file: `a swapped frame decrypts to the engine's bytes`, using two `FrameCryptor`s with a shared key.
-- [ ] **Step 6: Publish correctly.** For `nativeFrames` tracks, announce the engine's `width` and `height` instead of 320x180, and apply the start bitrate from Task 1 instead of the 1500 kbps cap. Add tests for both.
-- [ ] **Step 7: Follow the connection.** Every second, send the engine `targetBitrate` from the sender's stats, never above the user's bitrate.
+- [ ] **Step 6: Publish correctly.** For `nativeFrames` tracks, announce the engine's `width` and `height` instead of 128x72. Task 1 needed no other start bitrate. Add a test.
+- [ ] **Step 7: Follow the connection.** Start at 4 Mbps. Every 200 ms, send the engine 80% of `availableOutgoingBitrate`, never above the user's bitrate.
 - [ ] **Step 8: Run the tests, and `pnpm typecheck` in `fluxer_app`.** Expected: PASS. Commit "Send native frames over a LiveKit track".
 
 ### Task 4: Connect the engine to the app window

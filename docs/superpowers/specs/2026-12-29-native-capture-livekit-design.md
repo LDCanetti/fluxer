@@ -102,3 +102,25 @@ What the test showed the build needs:
 Not tested yet: a real LiveKit server, encryption on, a poor network, the engine's own encoder as the source, and the CPU cost of passing frames to the renderer.
 
 Later the same day: 3440x1440 at 6 Mbps also worked (59.4fps, 16 ms median delay). At 9 Mbps and above the delay grew to 149 ms or more, at 1080p too, so bitrate is the limit and not picture size. The build plan solves this first: `docs/superpowers/plans/2026-12-29-native-capture-livekit.md`.
+
+### Above 6 Mbps (Task 1 of the build plan, 2026-12-29)
+
+Tested through a local LiveKit 1.12.0 server with encryption on, using Fluxer's own LiveKit client. The video was a 3440x1440 recording at 60fps, padded to the wanted bitrate as a stand-in for the engine.
+
+| Run (20 s, the 6 Mbps one 12 s) | Received | Median delay | Slowest second's 95th percentile |
+|---|---|---|---|
+| 13 Mbps, run 1 | 60fps or more every second | 28 ms | 39 ms |
+| 13 Mbps, run 2 | 60fps or more every second | 29 ms | 37 ms |
+| 13 Mbps, run 3 | 60fps or more every second | 29 ms | 38 ms |
+| 6 Mbps | 60fps or more every second | 12 ms | 19 ms |
+
+The first 4 seconds of each run are left out. The bitrate starts near 5 Mbps and reaches 13 after about 14 s, so the first seconds of a share are less sharp.
+
+What made it work, all needed in the app:
+
+- **Follow the connection's estimate.** Start at 4 Mbps, then every 200 ms set the engine to 80% of `availableOutgoingBitrate`, never above the user's bitrate. Sending above the estimate is what built up delay.
+- **Use a 128x72 placeholder.** At 320x180 Chromium picked the graphics card's encoder, which stopped producing frames in most runs through the server. At 128x72 it picks the CPU encoder for that track only.
+- **Write an extra placeholder frame** when more than one engine frame is waiting, so a skipped placeholder doesn't add delay for the rest of the share.
+- **Make a new key frame** when a viewer asks for one.
+
+Not tested: a real network, and the engine's own encoder, which has larger key frames than this recording. Runs made while a game was using the graphics card could not be judged: the frames arrived and were decoded at 60fps, but the test's own frame reader fell behind.
