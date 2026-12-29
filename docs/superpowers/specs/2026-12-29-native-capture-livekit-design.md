@@ -124,3 +124,5 @@ What made it work, all needed in the app:
 - **Make a new key frame** when a viewer asks for one.
 
 Not tested: a real network, and the engine's own encoder, which has larger key frames than this recording. Runs made while a game was using the graphics card could not be judged: the frames arrived and were decoded at 60fps, but the test's own frame reader fell behind.
+
+The finished code was then run the same way, with and without encryption: 60fps at 10 to 18 ms, and about a second's gap on a full reconnect. It also needs the connection to start at 5 Mbps. LiveKit's own 1.5 Mbps start let one share drop to 1.3 Mbps and climb for half a minute.
