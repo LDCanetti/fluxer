@@ -2,11 +2,12 @@
 
 import {BUILD_CHANNEL} from '@electron/common/BuildChannel';
 import {DOWNLOAD_PAGE_URLS} from '@electron/common/Constants';
+import {FORK_RELEASE} from '@electron/common/ForkRelease';
 import {isPortableMode} from '@electron/common/UserDataPath';
 import {getUpdateBaseUrl, type ManualDesktopFormat} from '@electron/main/ShellDownloadFormats';
 
 export const UPDATE_BASE_URL = getUpdateBaseUrl();
-export const DOWNLOAD_PAGE_URL = DOWNLOAD_PAGE_URLS[BUILD_CHANNEL];
+export const DOWNLOAD_PAGE_URL = FORK_RELEASE?.page ?? DOWNLOAD_PAGE_URLS[BUILD_CHANNEL];
 
 export type ManualLatestFile = {url: string; sha256: string | null};
 

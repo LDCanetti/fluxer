@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {BUILD_CHANNEL, type BuildChannel} from '@electron/common/BuildChannel';
+import {FORK_RELEASE} from '@electron/common/ForkRelease';
 
 type DesktopDownloadArch = 'x64' | 'arm64';
 
@@ -38,6 +39,7 @@ export function resolveDesktopPackageOrigin(): string {
 }
 
 export function getUpdateBaseUrl(platform: NodeJS.Platform = process.platform): string {
+	if (FORK_RELEASE !== null) return FORK_RELEASE.feed;
 	return `${resolveDesktopPackageOrigin()}/desktop/${BUILD_CHANNEL}/${platform}/${DESKTOP_DOWNLOAD_ARCH}`;
 }
 

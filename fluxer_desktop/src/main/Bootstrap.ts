@@ -21,6 +21,7 @@ import {prewarmSystemCertificateStore} from '@electron/main/DesktopTrustedCertif
 import {armDesktopUpdate, checkDesktopUpdateNow} from '@electron/main/DesktopUpdateGate';
 import {armDesktopUpdatePoll, stopDesktopUpdatePoll, wakeDesktopUpdatePoll} from '@electron/main/DesktopUpdatePoll';
 import {DesktopUpdateRun, type DesktopUpdateTakeover} from '@electron/main/DesktopUpdateRun';
+import {armForkUpdates} from '@electron/main/ForkUpdates';
 import {hideDockWhenHeadless} from '@electron/main/HeadlessLaunch';
 import {isDesktopUpdateRequested, shouldDisableModuleUpdatesForLaunch} from '@electron/main/LaunchOptions';
 import {relaunchStableLaunchPath} from '@electron/main/LinuxLaunchPath';
@@ -216,6 +217,7 @@ async function runBootstrap(): Promise<void> {
 		await refuseUnsupportedBuild('the module system is turned off and this build has no offline renderer');
 		return;
 	}
+	if (!modulesEnabled) armForkUpdates(isMainWindowVisible);
 	let launchBlocked = false;
 	const moduleReady =
 		storeOpening === null
