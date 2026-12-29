@@ -24,6 +24,7 @@ export const NagbarType = {
 	VOICE_SESSION_RESTORE: 'voice-session-restore',
 	TERMS_ACCEPTANCE: 'terms-acceptance',
 	SOFTWARE_ENCODER: 'software-encoder',
+	SCREEN_SHARE_ADVICE: 'screen-share-advice',
 	VOICE_QUALITY: 'voice-quality',
 	STREAMER_MODE: 'streamer-mode',
 	DOMAIN_MOVED: 'domain-moved',
@@ -65,6 +66,7 @@ export interface NagbarConditions {
 	canShowVoiceSessionRestore: boolean;
 	needsTermsAcceptance: boolean;
 	canShowSoftwareEncoder: boolean;
+	canShowScreenShareAdvice: boolean;
 	canShowVoiceQuality: boolean;
 	canShowStreamerMode: boolean;
 	canShowDomainMoved: boolean;

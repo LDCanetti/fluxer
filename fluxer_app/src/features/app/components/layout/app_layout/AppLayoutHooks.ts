@@ -45,6 +45,7 @@ import {activeFluxerVoiceQualityNotice} from '@app/features/voice/engine/fluxer_
 import VoiceRuntime, {useVoiceRuntimeVersion} from '@app/features/voice/engine/VoiceRuntime';
 import {selectVoiceEngineV2AppConnectionWithFallback} from '@app/features/voice/engine/v2/VoiceEngineV2AppSelectors';
 import CallState from '@app/features/voice/state/CallState';
+import ScreenShareAdviceState from '@app/features/voice/state/ScreenShareAdviceState';
 import SoftwareEncoderWarning from '@app/features/voice/state/SoftwareEncoderWarning';
 import VoiceSessionRestore from '@app/features/voice/state/VoiceSessionRestore';
 import {
@@ -377,6 +378,7 @@ export const useNagbarConditions = (): NagbarConditions => {
 		canShowVoiceSessionRestore,
 		needsTermsAcceptance,
 		canShowSoftwareEncoder,
+		canShowScreenShareAdvice: ScreenShareAdviceState.suggestion !== null,
 		canShowVoiceQuality,
 		canShowStreamerMode,
 		canShowDomainMoved,
@@ -510,6 +512,12 @@ export const useActiveNagbars = (conditions: NagbarConditions): Array<NagbarStat
 				type: NagbarType.SOFTWARE_ENCODER,
 				priority: -2,
 				visible: conditions.canShowSoftwareEncoder,
+				dismissible: true,
+			},
+			{
+				type: NagbarType.SCREEN_SHARE_ADVICE,
+				priority: -1.75,
+				visible: conditions.canShowScreenShareAdvice,
 				dismissible: true,
 			},
 			{

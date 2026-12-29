@@ -602,8 +602,6 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 			logger.warn('No sender found for screen share encoder monitoring');
 			return;
 		}
-		// It would judge the placeholder's encoder, not the one that makes the video.
-		if (nativeFramesOf(track.mediaStreamTrack)) return;
 		this.encoderVerificationTimer = startScreenShareEncoderMonitor({
 			track,
 			codec,

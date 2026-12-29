@@ -29,6 +29,7 @@ import {
 import ActiveScreenShareSource, {type ScreenShareIngress} from '@app/features/voice/state/ActiveScreenShareSource';
 import {clearDesktopSourceIntent, setDesktopSourceIntent} from '@app/features/voice/state/DesktopSourceIntent';
 import LocalVoiceState from '@app/features/voice/state/LocalVoiceState';
+import ScreenShareAdviceState from '@app/features/voice/state/ScreenShareAdviceState';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import {
 	filterRoutableLinuxAudioSources,
@@ -780,6 +781,7 @@ async function runConfiguredDisplayScreenShare(
 		}
 	}
 	ActiveScreenShareSource.setIngress('renderer');
+	if (mode === 'start') ScreenShareAdviceState.startShare();
 	const useWaylandPortal = displayShareEnvironment === 'desktop-wayland';
 	const restartWaylandPortalForSwitch = useWaylandPortal && mode === 'switch';
 	if (electronApi) {

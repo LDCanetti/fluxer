@@ -26,6 +26,7 @@ import {VisionaryMfaNagbar} from '@app/features/app/components/layout/app_layout
 import {VoiceSessionRestoreNagbar} from '@app/features/app/components/layout/app_layout/nagbars/VoiceSessionRestoreNagbar';
 import {shouldShowPremiumFeatures} from '@app/features/premium/utils/PremiumUtils';
 import MobileLayout from '@app/features/ui/state/MobileLayout';
+import {ScreenShareAdviceNagbar} from '@app/features/voice/components/ScreenShareAdviceNagbar';
 import {SoftwareEncoderNagbar} from '@app/features/voice/components/SoftwareEncoderNagbar';
 import {VoiceQualityNotice} from '@app/features/voice/components/VoiceQualityNotice';
 import {observer} from 'mobx-react-lite';
@@ -85,6 +86,7 @@ const NAGBARS: Record<NagbarType, NagbarEntry> = {
 	[NagbarType.VISIONARY_MFA]: {Component: VisionaryMfaNagbar, premium: true},
 	[NagbarType.VOICE_SESSION_RESTORE]: {Component: VoiceSessionRestoreNagbar},
 	[NagbarType.SOFTWARE_ENCODER]: {Component: SoftwareEncoderNagbar},
+	[NagbarType.SCREEN_SHARE_ADVICE]: {Component: ScreenShareAdviceNagbar},
 	[NagbarType.VOICE_QUALITY]: {Component: VoiceQualityNotice},
 	[NagbarType.STREAMER_MODE]: {Component: StreamerModeNagbar},
 	[NagbarType.DOMAIN_MOVED]: {Component: DomainMovedNagbar},

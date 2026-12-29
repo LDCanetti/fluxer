@@ -24,6 +24,7 @@ import {
 import {supportsScalabilityMode} from '@app/features/voice/engine/livekit/LiveKitCapabilities';
 import ScreenShareCodecNegotiation from '@app/features/voice/engine/ScreenShareCodecNegotiation';
 import ActiveScreenShareSource from '@app/features/voice/state/ActiveScreenShareSource';
+import ScreenShareAdviceState from '@app/features/voice/state/ScreenShareAdviceState';
 import SoftwareEncoderWarning from '@app/features/voice/state/SoftwareEncoderWarning';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import {
@@ -1017,6 +1018,14 @@ export function startScreenShareEncoderMonitor(options: ScreenShareEncoderMonito
 		recordScreenShareDisplayFrameRate(options.track.mediaStreamTrack);
 		const sender = options.track.sender;
 		if (!sender) return;
+		const native = nativeFramesOf(options.track.mediaStreamTrack);
+		if (native) {
+			// WebRTC's own statistics would describe the placeholder.
+			ActiveScreenShareSource.setEncoding((native.stats?.fps ?? 0) > 0);
+			if (native.stats) ScreenShareAdviceState.observe(native.stats.offeredFps, native.stats.fps, false);
+			await options.reEnforce();
+			return;
+		}
 		const stats = await sender.getStats();
 		await syncScreenShareCaptureSize(sender);
 		await syncScreenShareRateCodec();
@@ -1027,6 +1036,11 @@ export function startScreenShareEncoderMonitor(options: ScreenShareEncoderMonito
 		const snapshot = collectScreenShareSendSnapshot(stats);
 		cpuLimitedTicks = snapshot.cpuLimited ? cpuLimitedTicks + 1 : 0;
 		const limit = classifyScreenShareSendLimit(sendSnapshot, snapshot, cpuLimitedTicks);
+		if (sendSnapshot !== null) {
+			const seconds = (snapshot.timestampMs - sendSnapshot.timestampMs) / 1000;
+			const encodedFps = (snapshot.framesEncoded - sendSnapshot.framesEncoded) / seconds;
+			ScreenShareAdviceState.observe(snapshot.sourceFramesPerSecond, encodedFps, limit === 'link');
+		}
 		sendSnapshot = snapshot;
 		if (limit !== ActiveScreenShareSource.getLimit()) {
 			logger.debug('Screen share send limit changed', {limit, codec: options.codec});
@@ -1055,6 +1069,7 @@ export function startScreenShareEncoderMonitor(options: ScreenShareEncoderMonito
 		cancelled = true;
 		clearTimeout(timer);
 		stopLoweredFrameRate();
+		ScreenShareAdviceState.hide();
 		ActiveScreenShareSource.setEncoding(false);
 		ActiveScreenShareSource.setLimit(null);
 	};
