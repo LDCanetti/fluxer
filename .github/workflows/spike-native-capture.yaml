@@ -110,7 +110,8 @@ jobs:
           export OPENSSL_ROOT_DIR=$(sed -n 's/^OPENSSL_ROOT_DIR=//p' native-deps.txt | tr -d '\r')
           export OPENSSL_STATIC=1
           [ -n "$FFMPEG_DIR" ] && [ -n "$OPENSSL_ROOT_DIR" ]
-          cargo build -p fluxer-voice-desktop --release --locked --target "$TARGET" --lib --bin spike_capture --bin probe_encoders
+          # The static CRT flags live in fluxer_voice/desktop/.cargo, which cargo only reads from there.
+          (cd fluxer_voice/desktop && cargo build -p fluxer-voice-desktop --release --locked --target "$TARGET" --lib --bin spike_capture --bin probe_encoders)
           mkdir -p spike-out
           cp "target/$TARGET/release/fluxer_voice_desktop.dll" spike-out/fluxer-voice.win32-x64-msvc.node
           cp "target/$TARGET/release/spike_capture.exe" "target/$TARGET/release/probe_encoders.exe" spike-out/
