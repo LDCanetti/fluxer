@@ -29,14 +29,28 @@ export interface LocalScreenShareStats {
 	readonly height: number;
 }
 
+/** Without `rgba` there is no picture to show. */
+export interface LocalScreenShareSnapshot {
+	readonly id: number;
+	readonly width: number;
+	readonly height: number;
+	readonly rgba?: Uint8Array | null;
+}
+
+export const LOCAL_SCREEN_SHARE_SNAPSHOT_EDGE_MAX = 640;
+
 /** The control port carries these to the app. Encoded frames use a port of their own, so a worker can own it. */
 export type LocalScreenShareToApp =
 	| {readonly kind: 'started'}
 	| {readonly kind: 'failed'; readonly detail: string}
 	| {readonly kind: 'ended'}
-	| {readonly kind: 'stats'; readonly stats: LocalScreenShareStats};
+	| {readonly kind: 'stats'; readonly stats: LocalScreenShareStats}
+	| {readonly kind: 'snapshot'; readonly snapshot: LocalScreenShareSnapshot};
 
-export type LocalScreenShareToHost = ({readonly kind: 'retarget'} & LocalScreenShareTarget) | {readonly kind: 'stop'};
+export type LocalScreenShareToHost =
+	| ({readonly kind: 'retarget'} & LocalScreenShareTarget)
+	| {readonly kind: 'snapshot'; readonly id: number}
+	| {readonly kind: 'stop'};
 
 export interface LocalScreenShareWindowPortMessage {
 	readonly type: typeof LOCAL_SCREEN_SHARE_WINDOW_PORT_MESSAGE_TYPE;

@@ -9,7 +9,7 @@ use napi_derive::napi;
 
 use crate::host::local_share::{
     LocalShare, LocalShareFrame, LocalShareNotice, LocalShareRequest, LocalShareSink,
-    LocalShareTarget,
+    LocalShareSnapshot, LocalShareTarget,
 };
 use crate::host::protocol::ScreenCursor;
 use crate::host::screen::{HardwareFirst, PlatformCapture};
@@ -51,6 +51,15 @@ pub struct LocalScreenShareNotice {
     pub detail: Option<String>,
 }
 
+/// `rgba` is missing when there is no picture to show.
+#[napi(object, object_from_js = false)]
+pub struct LocalScreenShareSnapshot {
+    pub id: u32,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Option<Uint8Array>,
+}
+
 #[napi(object, object_from_js = false)]
 pub struct LocalScreenShareStats {
     pub encoder: String,
@@ -80,10 +89,20 @@ type NoticeCallback = ThreadsafeFunction<
     true,
     0,
 >;
+type SnapshotCallback = ThreadsafeFunction<
+    LocalShareSnapshot,
+    Unknown<'static>,
+    LocalScreenShareSnapshot,
+    Status,
+    false,
+    true,
+    0,
+>;
 
 struct JsSink {
     on_frame: FrameCallback,
     on_notice: NoticeCallback,
+    on_snapshot: SnapshotCallback,
     queued: Arc<AtomicUsize>,
 }
 
@@ -106,6 +125,11 @@ impl LocalShareSink for JsSink {
     fn notice(&self, notice: LocalShareNotice) {
         self.on_notice
             .call(notice, ThreadsafeFunctionCallMode::NonBlocking);
+    }
+
+    fn snapshot(&self, snapshot: LocalShareSnapshot) {
+        self.on_snapshot
+            .call(snapshot, ThreadsafeFunctionCallMode::NonBlocking);
     }
 }
 
@@ -131,6 +155,22 @@ fn notice_to_js(notice: LocalShareNotice) -> LocalScreenShareNotice {
     }
 }
 
+fn snapshot_to_js(snapshot: LocalShareSnapshot) -> LocalScreenShareSnapshot {
+    let (width, height, rgba) = snapshot.picture.map_or((0, 0, None), |picture| {
+        (
+            picture.width,
+            picture.height,
+            Some(Uint8Array::from(picture.rgba)),
+        )
+    });
+    LocalScreenShareSnapshot {
+        id: snapshot.request_id,
+        width,
+        height,
+        rgba,
+    }
+}
+
 fn share_error(error: &std::io::Error) -> napi::Error {
     napi::Error::from_reason(error.to_string())
 }
@@ -147,6 +187,7 @@ impl LocalScreenShare {
         request: LocalScreenShareRequest,
         on_frame: Function<'_, LocalScreenShareFrame, Unknown<'static>>,
         on_notice: Function<'_, LocalScreenShareNotice, Unknown<'static>>,
+        on_snapshot: Function<'_, LocalScreenShareSnapshot, Unknown<'static>>,
     ) -> Result<Self> {
         start_hardware_probe();
         let queued = Arc::new(AtomicUsize::new(0));
@@ -162,6 +203,10 @@ impl LocalScreenShare {
             .build_threadsafe_function::<LocalShareNotice>()
             .weak::<true>()
             .build_callback(|context| Ok(notice_to_js(context.value)))?;
+        let on_snapshot: SnapshotCallback = on_snapshot
+            .build_threadsafe_function::<LocalShareSnapshot>()
+            .weak::<true>()
+            .build_callback(|context| Ok(snapshot_to_js(context.value)))?;
         let share = LocalShare::spawn::<PlatformCapture>(
             LocalShareRequest {
                 source_id: request.source_id,
@@ -177,6 +222,7 @@ impl LocalScreenShare {
             Arc::new(JsSink {
                 on_frame,
                 on_notice,
+                on_snapshot,
                 queued,
             }),
         )
@@ -209,6 +255,11 @@ impl LocalScreenShare {
                 max_height: target.max_height,
             })
             .map_err(|error| share_error(&error))
+    }
+
+    #[napi]
+    pub fn snapshot(&self, id: u32, max_edge: u32) {
+        self.share.snapshot(id, max_edge);
     }
 
     #[napi]

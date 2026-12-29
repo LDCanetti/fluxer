@@ -1126,7 +1126,8 @@ export function registerFluxerVoiceHost(): void {
 	controller = host;
 	const shares = new LocalScreenShareLauncher({
 		fork: forkFluxerVoiceHost,
-		nativeAvailable: resolveFluxerVoiceNative,
+		// Not resolveFluxerVoiceNative: a slow first check would turn native shares off until the app restarts.
+		nativeAvailable: startFluxerVoiceNativeProbe,
 		processesChanged: reportStreamingHosts('share'),
 	});
 	localScreenShares = shares;

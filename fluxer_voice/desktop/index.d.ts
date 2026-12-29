@@ -194,6 +194,13 @@ export interface LocalShareNotice {
 	detail?: string | null;
 }
 
+export interface LocalShareSnapshot {
+	id: number;
+	width: number;
+	height: number;
+	rgba?: Uint8Array | null;
+}
+
 export interface LocalShareStats {
 	encoder: string;
 	hardware: boolean;
@@ -209,11 +216,13 @@ export class LocalScreenShare {
 		request: LocalShareRequest,
 		onFrame: (frame: LocalShareFrame) => void,
 		onNotice: (notice: LocalShareNotice) => void,
+		onSnapshot: (snapshot: LocalShareSnapshot) => void,
 	);
 	setTarget(bitrateBps: number): void;
 	requestKeyFrame(): void;
 	setPaused(paused: boolean): void;
 	retarget(target: LocalShareTarget): void;
+	snapshot(id: number, maxEdge: number): void;
 	stats(): LocalShareStats | null;
 	stop(): void;
 }

@@ -43,8 +43,9 @@ function startLocalScreenShare(
 			request: LocalScreenShareRequest,
 			onFrame: LocalScreenShareEngineEvents['onFrame'],
 			onNotice: LocalScreenShareEngineEvents['onNotice'],
+			onSnapshot: LocalScreenShareEngineEvents['onSnapshot'],
 		) => LocalScreenShareEngine
-	)(request, events.onFrame, events.onNotice);
+	)(request, events.onFrame, events.onNotice, events.onSnapshot);
 }
 
 function discardRemotePreviewHandle(endpoint: string, ntHandle: number): void {

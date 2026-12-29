@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {LocalScreenShareLauncher, type LocalScreenShareProcess} from '@electron/main/LocalScreenShareLauncher';
+import {createFluxerVoicePreloadAPI} from '@electron/preload/FluxerVoicePreload';
 import {
 	type LocalScreenShareEngine,
 	type LocalScreenShareEngineEvents,
@@ -60,6 +61,7 @@ function hostHarness(load?: () => never) {
 		requestKeyFrame: vi.fn(),
 		setPaused: vi.fn(),
 		retarget: vi.fn(),
+		snapshot: vi.fn(),
 		stats: vi.fn(() => STATS),
 		stop: vi.fn(),
 	} satisfies LocalScreenShareEngine;
@@ -110,6 +112,16 @@ describe('LocalScreenShareHost', () => {
 		control.receive({kind: 'retarget', ...target});
 		control.receive({kind: 'retarget', ...target, fps: 0});
 		expect(engine.retarget.mock.calls).toEqual([[target]]);
+	});
+
+	it('answers a request for a preview picture', () => {
+		const {control, engine, events} = hostHarness();
+		control.receive({kind: 'snapshot', id: 4});
+		control.receive({kind: 'snapshot'});
+		expect(engine.snapshot.mock.calls).toEqual([[4, 640]]);
+		const snapshot = {id: 4, width: 1, height: 1, rgba: new Uint8Array(4)};
+		events().onSnapshot(snapshot);
+		expect(control.sent).toEqual([{kind: 'snapshot', snapshot}]);
 	});
 
 	it('sends stats once a second while capturing', () => {
@@ -167,6 +179,15 @@ describe('request', () => {
 		}
 		expect(readLocalScreenShareRequest({...REQUEST, fps: 1.5})).toBeNull();
 		expect(readLocalScreenShareRequest(null)).toBeNull();
+	});
+});
+
+describe('preload', () => {
+	it("asks for a native share even when the server has not granted Fluxer's own voice engine", async () => {
+		const invoke = vi.fn(async () => ({ok: true, portId: 3}));
+		const api = createFluxerVoicePreloadAPI({invoke, on: () => {}}, false, {postMessage: () => {}});
+		expect(await api.fluxerVoice.requestLocalScreenShare(REQUEST)).toEqual({ok: true, portId: 3});
+		expect(invoke).toHaveBeenCalledWith('fluxer-local-screen-share:request', REQUEST);
 	});
 });
 

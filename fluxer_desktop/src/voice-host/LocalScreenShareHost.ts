@@ -3,7 +3,9 @@
 import {errorMessage} from '@electron/common/ErrorMessage';
 import {FluxerVoiceHostExitCode} from '@fluxer/desktop_ipc/src/FluxerVoiceContract';
 import {
+	LOCAL_SCREEN_SHARE_SNAPSHOT_EDGE_MAX,
 	type LocalScreenShareRequest,
+	type LocalScreenShareSnapshot,
 	type LocalScreenShareStats,
 	type LocalScreenShareTarget,
 	type LocalScreenShareToApp,
@@ -20,6 +22,7 @@ export interface LocalScreenShareEngine {
 	requestKeyFrame(): void;
 	setPaused(paused: boolean): void;
 	retarget(target: LocalScreenShareTarget): void;
+	snapshot(id: number, maxEdge: number): void;
 	stats(): LocalScreenShareStats | null;
 	stop(): void;
 }
@@ -32,6 +35,7 @@ export interface LocalScreenShareEngineEvents {
 		readonly width: number;
 		readonly height: number;
 	}) => void;
+	readonly onSnapshot: (snapshot: LocalScreenShareSnapshot) => void;
 	readonly onNotice: (notice: {readonly kind: 'started' | 'failed' | 'ended'; readonly detail?: string | null}) => void;
 }
 
@@ -104,6 +108,10 @@ export function serveLocalScreenShare(
 			end(null);
 			return;
 		}
+		if (message.kind === 'snapshot' && Number.isInteger(message.id)) {
+			command((running) => running.snapshot(message.id as number, LOCAL_SCREEN_SHARE_SNAPSHOT_EDGE_MAX));
+			return;
+		}
 		const target = message.kind === 'retarget' ? readLocalScreenShareTarget(message) : null;
 		if (target !== null) command((running) => running.retarget(target));
 	});
@@ -122,6 +130,9 @@ export function serveLocalScreenShare(
 		engine = deps.startEngine(request, {
 			onFrame: ({data, key}) => {
 				if (!ended) video.postMessage({kind: 'frame', data, key});
+			},
+			onSnapshot: (snapshot) => {
+				if (!ended) send({kind: 'snapshot', snapshot});
 			},
 			onNotice: ({kind, detail}) => {
 				if (ended) return;

@@ -344,9 +344,6 @@ export function createFluxerVoicePreloadAPI(
 	});
 
 	const requestLocalScreenShare = async (request: LocalScreenShareRequest): Promise<LocalScreenSharePortResult> => {
-		if (!native) {
-			return {ok: false, reason: FluxerVoicePortRefusal.UNAVAILABLE};
-		}
 		try {
 			return (await renderer.invoke(LOCAL_SCREEN_SHARE_CHANNELS.request, request)) as LocalScreenSharePortResult;
 		} catch {

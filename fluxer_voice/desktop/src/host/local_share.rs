@@ -13,6 +13,7 @@ use super::pump::EncodedVideo;
 use super::screen::{
     CaptureBackend, EncoderFactory, ScreenNotice, ScreenRequest, ScreenSession, ScreenShared,
 };
+use crate::preview::snapshot::{RgbaSnapshot, SnapshotOutcome, SnapshotRequest};
 use crate::video::codec::EncodePath;
 use crate::video::encode::EncoderMode;
 
@@ -95,11 +96,20 @@ pub struct LocalShareStats {
     pub height: u32,
 }
 
+/// A small picture for the sharer's own preview. `None` means there is no picture to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalShareSnapshot {
+    pub request_id: u32,
+    pub picture: Option<RgbaSnapshot>,
+}
+
 pub trait LocalShareSink: Send + Sync + 'static {
     /// Returns false when the reader is too far behind to take the frame.
     fn frame(&self, frame: LocalShareFrame) -> bool;
 
     fn notice(&self, notice: LocalShareNotice);
+
+    fn snapshot(&self, snapshot: LocalShareSnapshot);
 }
 
 pub type EncoderFactoryMaker = Box<dyn Fn() -> Box<dyn EncoderFactory> + Send + Sync>;
@@ -165,6 +175,7 @@ impl Delivery {
                     self.finish(&mut state, LocalShareNotice::Failed { detail });
                 }
                 ScreenNotice::Ended { .. } => self.finish(&mut state, LocalShareNotice::Ended),
+                ScreenNotice::Snapshot(outcome) => self.snapshot(outcome),
                 // A minimized window has no frames yet, which is not a failure to start.
                 ScreenNotice::CaptureCondition {
                     condition: Some(_), ..
@@ -180,6 +191,13 @@ impl Delivery {
                 },
             );
         }
+    }
+
+    fn snapshot(&self, outcome: SnapshotOutcome) {
+        self.sink.snapshot(LocalShareSnapshot {
+            request_id: u32::try_from(outcome.request_id).unwrap_or(u32::MAX),
+            picture: outcome.result.ok(),
+        });
     }
 
     fn start(&self, state: &mut DeliveryState) {
@@ -292,7 +310,9 @@ impl LocalShare {
             return Ok(());
         }
         let session = open_session(&self.make_session, &self.delivery, &self.request)?;
-        self.session.stop();
+        if let Some(unanswered) = self.session.stop() {
+            self.delivery.snapshot(unanswered);
+        }
         self.session = session;
         self.started_with = target;
         if let Some(bitrate_bps) = self.target_bps {
@@ -300,6 +320,22 @@ impl LocalShare {
         }
         self.session.shared().set_route_open(!self.paused);
         Ok(())
+    }
+
+    /// Every request is answered through the sink, except when the share stops first.
+    pub fn snapshot(&self, request_id: u32, max_edge: u32) {
+        let request = SnapshotRequest {
+            request_id: request_id.into(),
+            max_edge,
+        };
+        match self.session.shared().tap.request(request) {
+            Ok(Some(superseded)) => self.delivery.snapshot(superseded),
+            Ok(None) => {}
+            Err(error) => self.delivery.snapshot(SnapshotOutcome {
+                request_id: request_id.into(),
+                result: Err(error),
+            }),
+        }
     }
 
     #[must_use]
@@ -430,7 +466,11 @@ mod tests {
             _snapshotter: &mut ScreenSnapshotter,
             max_edge: u32,
         ) -> Result<RgbaSnapshot, SnapshotError> {
-            Err(SnapshotError::MaxEdge(max_edge))
+            Ok(RgbaSnapshot {
+                width: max_edge,
+                height: 1,
+                rgba: vec![0; max_edge as usize * 4],
+            })
         }
     }
 
@@ -555,6 +595,7 @@ mod tests {
     struct Seen {
         frames: Mutex<Vec<LocalShareFrame>>,
         notices: Mutex<Vec<LocalShareNotice>>,
+        snapshots: Mutex<Vec<LocalShareSnapshot>>,
         refuse: AtomicBool,
     }
 
@@ -569,6 +610,10 @@ mod tests {
 
         fn notice(&self, notice: LocalShareNotice) {
             self.notices.lock().unwrap().push(notice);
+        }
+
+        fn snapshot(&self, snapshot: LocalShareSnapshot) {
+            self.snapshots.lock().unwrap().push(snapshot);
         }
     }
 
@@ -773,6 +818,33 @@ mod tests {
         assert!(stats.hardware);
         assert!(stats.offered_fps >= stats.fps, "{stats:?}");
         assert!(seen.count() > 0);
+    }
+
+    #[test]
+    fn a_snapshot_is_answered_even_while_nobody_watches() {
+        let (mut share, seen) = share("snapshot");
+        wait_until("a frame", || seen.count() >= 1);
+        share.set_paused(true);
+        share.snapshot(7, 64);
+        wait_until("the snapshot", || {
+            !seen.snapshots.lock().unwrap().is_empty()
+        });
+        let snapshots = seen.snapshots.lock().unwrap();
+        assert_eq!(snapshots[0].request_id, 7);
+        assert_eq!(snapshots[0].picture.as_ref().unwrap().width, 64);
+    }
+
+    #[test]
+    fn a_snapshot_that_cannot_be_made_is_answered_without_a_picture() {
+        let (share, seen) = share("snapshot-refused");
+        share.snapshot(8, 0);
+        assert_eq!(
+            *seen.snapshots.lock().unwrap(),
+            vec![LocalShareSnapshot {
+                request_id: 8,
+                picture: None
+            }]
+        );
     }
 
     #[test]
