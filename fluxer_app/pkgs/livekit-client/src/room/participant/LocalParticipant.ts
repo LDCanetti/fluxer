@@ -32,6 +32,7 @@ import {
 	hasFrameMetadataPublishOptions,
 	isFrameMetadataSupported,
 } from '../../frameMetadata/utils.ts';
+import {publishedSize} from '../../nativeFrames/NativeFrames.ts';
 import type {InternalRoomOptions} from '../../options.ts';
 import type {NonSharedUint8Array} from '../../type-polyfills/non-shared-typed-arrays.ts';
 import TypedPromise from '../../utils/TypedPromise.ts';
@@ -1048,6 +1049,7 @@ export default class LocalParticipant extends Participant {
 					dims,
 				});
 			}
+			dims = publishedSize(opts, dims);
 			req.width = dims.width;
 			req.height = dims.height;
 			if (isLocalVideoTrack(track)) {
@@ -1127,6 +1129,9 @@ export default class LocalParticipant extends Participant {
 				track.publishOptions = opts;
 			}
 			this.emit(ParticipantEvent.LocalSenderCreated, track.sender, track, opts.videoCodec, track.mediaStreamID);
+			// The encryption worker swaps the frames when the room has one, also while encryption is off.
+			if (!this.roomOptions.e2ee && !this.roomOptions.encryption) opts.nativeFrames?.attachUnencrypted(track.sender);
+			opts.nativeFrames?.follow(track.sender);
 
 			if (isLocalVideoTrack(track)) {
 				opts.degradationPreference ??= getDefaultDegradationPreference(track);

@@ -4,6 +4,7 @@
 import {workerLogger} from '../../logger.ts';
 import type {VideoCodec} from '../../room/track/options.ts';
 import type {NonSharedUint8Array} from '../../type-polyfills/non-shared-typed-arrays.ts';
+import {handleNativeFramesMessage, withNativeFrames} from '../../nativeFrames/nativeFrameSwaps.ts';
 import {AsyncQueue} from '../../utils/AsyncQueue.ts';
 import {KEY_PROVIDER_DEFAULTS} from '../constants.ts';
 import {CryptorErrorReason} from '../errors.ts';
@@ -54,6 +55,7 @@ workerLogger.setLevel(workerLogger.getLevel());
 
 self.addEventListener('message', (ev) => {
 	messageQueue.run(async () => {
+		if (handleNativeFramesMessage(ev.data)) return;
 		const {kind, data}: E2EEWorkerMessage = ev.data;
 
 		switch (kind) {
@@ -88,7 +90,7 @@ self.addEventListener('message', (ev) => {
 				pubCryptor.setHasFrameMetadata(data.hasPacketTrailer);
 				pubCryptor.setupTransform(
 					kind,
-					data.readableStream,
+					withNativeFrames(data.readableStream, data.nativeFramesId),
 					data.writableStream,
 					data.trackId,
 					data.codec,
@@ -368,7 +370,7 @@ if (self.RTCTransformEvent) {
 			workerLogger.debug('onrtctransform setup', {participantIdentity, trackId, codec});
 			cryptor.setupTransform(
 				kind,
-				transformer.readable,
+				withNativeFrames(transformer.readable, options.nativeFramesId),
 				transformer.writable,
 				trackId,
 				codec,

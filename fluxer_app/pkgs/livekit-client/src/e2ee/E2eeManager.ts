@@ -549,6 +549,7 @@ export class E2EEManager
 			trackId ?? track.mediaStreamID,
 			resolvedCodec,
 			isVideoTrack(track) ? (track.publishOptions?.frameMetadata ?? track.publishOptions?.packetTrailer) : undefined,
+			isVideoTrack(track) ? track.publishOptions?.nativeFrames : undefined,
 		);
 	}
 
@@ -627,10 +628,12 @@ export class E2EEManager
 		trackId: string,
 		codec?: VideoCodec,
 		frameMetadata?: TrackPublishOptions['frameMetadata'],
+		nativeFrames?: TrackPublishOptions['nativeFrames'],
 	) {
 		if (!this.worker) {
 			return;
 		}
+		nativeFrames?.useWorker(this.worker);
 
 		if (!this.room?.localParticipant.identity || this.room.localParticipant.identity === '') {
 			throw TypeError('local identity needs to be known in order to set up encrypted sender');
@@ -663,6 +666,7 @@ export class E2EEManager
 				codec,
 				hasPacketTrailer: hasFrameMetadataPublishOptions(frameMetadata),
 				packetTrailer: frameMetadata,
+				nativeFramesId: nativeFrames?.id,
 			};
 			sender.transform = new RTCRtpScriptTransform(this.worker, options);
 		} else {
@@ -679,6 +683,7 @@ export class E2EEManager
 					participantIdentity: this.room.localParticipant.identity,
 					hasPacketTrailer: hasFrameMetadataPublishOptions(frameMetadata),
 					packetTrailer: frameMetadata,
+					nativeFramesId: nativeFrames?.id,
 				},
 			};
 			this.worker.postMessage(msg, [senderStreams.readable, senderStreams.writable]);
