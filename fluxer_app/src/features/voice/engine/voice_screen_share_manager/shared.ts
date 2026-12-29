@@ -68,6 +68,7 @@ import {
 	probeFluxerVoiceScreenRate,
 } from '@fluxer/voice_client';
 import {type NativeScreenSelfViewTrack, nativeScreenShareOf, screenShareCaptureSize} from '@fluxer/voice_client/room';
+import {carrierTarget, nativeFramesOf} from '@pkgs/livekit-client/src/nativeFrames/NativeFrames';
 
 export const logger = new Logger('VoiceEngineV2ScreenShareSupport');
 const GPU_ENCODER_REPORT_START_TIMEOUT_MS = 500;
@@ -535,9 +536,11 @@ interface ScreenShareSenderEnforcement {
 
 export async function enforceScreenShareSenderParameters(
 	sender: TrackSender,
-	target: ScreenShareTarget,
+	chosenTarget: ScreenShareTarget,
 	options: ScreenShareSenderCodecOptions = {},
 ): Promise<ScreenShareSenderEnforcement> {
+	const native = sender.track !== null && nativeFramesOf(sender.track) !== undefined;
+	const target = native && sender.track ? carrierTarget(sender.track, chosenTarget) : chosenTarget;
 	try {
 		const codec = resolveScreenShareSenderCodec(
 			options.codecOverride,
@@ -550,7 +553,7 @@ export async function enforceScreenShareSenderParameters(
 			encodings,
 			target,
 			capture: readScreenShareCaptureSize(sender),
-			scalabilityMode: getScreenShareLayeringForCodec(codec).scalabilityMode,
+			scalabilityMode: native ? undefined : getScreenShareLayeringForCodec(codec).scalabilityMode,
 		});
 		const applied = next.encodings.map((encoding, index) =>
 			encodings[index].active === false ? encodings[index] : encoding,

@@ -42,6 +42,7 @@ export {
 	type NativeScreenAudioStart,
 } from '../media/NativeScreenAudioSlot';
 export {
+	createNativeScreenShare,
 	type NativeScreenAudioCapture,
 	type NativeScreenAudioFailure,
 	NativeScreenCaptureNotice,
@@ -49,9 +50,11 @@ export {
 	NativeScreenEncoderMode,
 	type NativeScreenSelfViewTrack,
 	type NativeScreenShare,
+	type NativeScreenShareEnvironment,
 	type NativeScreenShareFactory,
 	type NativeScreenShareRequest,
 	NativeScreenShareStartError,
+	type NativeScreenSnapshot,
 	NativeScreenStartErrorKind,
 	type NativeScreenTier,
 	type NativeScreenWindowShown,

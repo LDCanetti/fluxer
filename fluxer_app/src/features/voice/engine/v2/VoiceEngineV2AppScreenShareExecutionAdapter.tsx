@@ -118,6 +118,7 @@ import type {NativeAudioStartOptions} from '@app/types/electron.d';
 import {type NativeScreenShare, nativeScreenShareOf} from '@fluxer/voice_client/room';
 import type {VoiceEngineV2ScreenOptions} from '@fluxer/voice_engine_v2/src/protocol/types';
 import {msg} from '@lingui/core/macro';
+import {nativeFramesOf} from '@pkgs/livekit-client/src/nativeFrames/NativeFrames';
 
 export type {DeviceScreenShareCaptureOptions} from '@app/features/voice/engine/voice_screen_share_manager/shared';
 
@@ -601,6 +602,8 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 			logger.warn('No sender found for screen share encoder monitoring');
 			return;
 		}
+		// It would judge the placeholder's encoder, not the one that makes the video.
+		if (nativeFramesOf(track.mediaStreamTrack)) return;
 		this.encoderVerificationTimer = startScreenShareEncoderMonitor({
 			track,
 			codec,
@@ -893,7 +896,8 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 
 	private activeNativeScreenShare(room: Room | null): NativeScreenShare | null {
 		const track = room?.localParticipant?.getTrackPublication(Track.Source.ScreenShare)?.track?.mediaStreamTrack;
-		return track ? nativeScreenShareOf(track) : null;
+		// Shares on LiveKit calls keep their audio in the native audio bridge, not in the share.
+		return track && !nativeFramesOf(track) ? nativeScreenShareOf(track) : null;
 	}
 
 	private async ensureNativeScreenShareAudio(

@@ -13,6 +13,11 @@ import type {ScreenShareCaptureOptions, VideoCodec} from '@app/features/voice/ca
 import {isFluxerVoiceCaptureActive} from '@app/features/voice/engine/fluxer_voice/FluxerVoiceCapture';
 import {activeFluxerVoiceNativeScreenShare} from '@app/features/voice/engine/fluxer_voice/FluxerVoiceRoomRegistry';
 import {watchFluxerVoiceScreenCaptureNotices} from '@app/features/voice/engine/fluxer_voice/FluxerVoiceScreenCaptureNotice';
+import {
+	armNativeCapture,
+	disarmNativeCapture,
+	installNativeCapture,
+} from '@app/features/voice/engine/livekit/LiveKitNativeCapture';
 import MediaEngine from '@app/features/voice/engine/MediaEngineFacade';
 import ScreenShareCodecNegotiation from '@app/features/voice/engine/ScreenShareCodecNegotiation';
 import {
@@ -88,6 +93,8 @@ import {
 } from '@fluxer/voice_client/room';
 
 const logger = new Logger('ScreenShareStartFlow');
+
+installNativeCapture(() => restartActiveScreenShareCapture());
 
 type LinuxNativeAudioRule = NonNullable<NativeAudioStartOptions['linuxRule']>;
 
@@ -797,6 +804,7 @@ async function runConfiguredDisplayScreenShare(
 		captureOptions,
 		publishOptions,
 		includeAudio: requestedAudio,
+		target,
 	} = await getConfiguredScreenShareOptions({
 		shareContext: 'display',
 		displayShareEnvironment,
@@ -969,6 +977,9 @@ async function runConfiguredDisplayScreenShare(
 			if (!useWaylandPortal && sourceId) {
 				setDesktopSourceIntent({sourceId, includeAudio: false});
 			}
+			const sourceSize = options?.sourceDimensions ?? null;
+			const audioFromChromium = Boolean(captureOptions.audio);
+			if (armNativeCapture({sourceId, sourceSize, target, audioFromChromium, mode})) publishOptions.videoCodec = 'h264';
 			let operationSucceeded = false;
 			if (mode === 'switch' && !restartWaylandPortalForSwitch) {
 				operationSucceeded = await MediaEngine.replaceActiveDisplayScreenShare(
@@ -1063,6 +1074,7 @@ async function runConfiguredDisplayScreenShare(
 			}
 			throw error;
 		} finally {
+			disarmNativeCapture();
 			if (!useWaylandPortal) {
 				clearDesktopSourceIntent();
 			}

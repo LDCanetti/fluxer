@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+import type {TrackPublishOptions} from '../room/track/options.ts';
 import type {NativeFramesMessage} from './nativeFrameSwaps.ts';
 
 const START_BITRATE_BPS = 4_000_000;
 const CONNECTION_SHARE = 0.8;
 const FOLLOW_MS = 200;
+
+// The placeholder's own limits must never hold the engine's frames back.
+const CARRIER_BITRATE_SHARE = 1.5;
+const CARRIER_MAX_FPS = 240;
 
 export interface NativeFramesOptions {
 	port: MessagePort;
@@ -19,6 +24,17 @@ interface Size {
 	height: number;
 }
 
+/** What the engine reports about its own capture and encoder. */
+export interface NativeFramesStats {
+	encoder: string;
+	hardware: boolean;
+	fps: number;
+	offeredFps: number;
+	encodeMs: number;
+	width: number;
+	height: number;
+}
+
 let nextId = 0;
 
 /** The app side of a native share: connects the engine's port to the worker that swaps the frames. */
@@ -27,6 +43,7 @@ export class NativeFrames {
 	width: number;
 	height: number;
 	maxBitrateBps: number;
+	stats: NativeFramesStats | undefined;
 	private worker: Worker | undefined;
 	private following: ReturnType<typeof setInterval> | undefined;
 	private closed = false;
@@ -40,6 +57,16 @@ export class NativeFrames {
 	/** The connection estimate starts here. Starting it below what the engine sends makes it collapse and climb slowly. */
 	get startBitrateKbps(): number {
 		return Math.round(Math.min(START_BITRATE_BPS / CONNECTION_SHARE, this.maxBitrateBps) / 1000);
+	}
+
+	report(stats: NativeFramesStats): void {
+		this.stats = stats;
+		this.width = stats.width;
+		this.height = stats.height;
+	}
+
+	get isClosed(): boolean {
+		return this.closed;
 	}
 
 	/** Safe to call again when a reconnect publishes the track a second time: the port moves only once. */
@@ -114,10 +141,12 @@ function connectionLimit(stats: RTCStatsReport | undefined): number | undefined 
 }
 
 const framesOfTracks = new WeakMap<MediaStreamTrack, NativeFrames>();
+let newest: {trackId: string; frames: NativeFrames} | undefined;
 
 /** Whatever publishes or replaces this track then sends the engine's video in its place. */
 export function setNativeFrames(placeholder: MediaStreamTrack, frames: NativeFrames): void {
 	framesOfTracks.set(placeholder, frames);
+	newest = {trackId: placeholder.id, frames};
 }
 
 export function nativeFramesOf(track: MediaStreamTrack): NativeFrames | undefined {
@@ -127,6 +156,54 @@ export function nativeFramesOf(track: MediaStreamTrack): NativeFrames | undefine
 export function publishedSize(track: MediaStreamTrack, size: Size): Size {
 	const frames = nativeFramesOf(track);
 	return frames ? {width: frames.width, height: frames.height} : size;
+}
+
+/** One H.264 layer, whatever was asked for: the engine makes nothing else. */
+export function nativePublishOptions(track: MediaStreamTrack, options: TrackPublishOptions): TrackPublishOptions {
+	const frames = nativeFramesOf(track);
+	if (frames === undefined) return options;
+	return {
+		...options,
+		videoCodec: 'h264',
+		simulcast: false,
+		backupCodec: false,
+		scalabilityMode: undefined,
+		screenShareEncoding: {
+			maxBitrate: frames.maxBitrateBps * CARRIER_BITRATE_SHARE,
+			maxFramerate: CARRIER_MAX_FPS,
+			priority: 'high',
+		},
+	};
+}
+
+/** The limits for a sender whose track is only a placeholder. */
+export function carrierTarget<T extends {maxBitrate: number; frameRate: number}>(
+	track: MediaStreamTrack,
+	target: T,
+): T {
+	if (nativeFramesOf(track) === undefined) return target;
+	return {...target, maxBitrate: target.maxBitrate * CARRIER_BITRATE_SHARE, frameRate: CARRIER_MAX_FPS};
+}
+
+/** Statistics about the placeholder say nothing useful, so the engine's own take their place. */
+export function nativeTrackStats<T extends {trackIdentifier?: string; framesEncoded?: number}>(track: T): T {
+	if (newest === undefined || newest.trackId !== track.trackIdentifier || newest.frames.isClosed) return track;
+	const {stats} = newest.frames;
+	if (stats === undefined) return track;
+	return {
+		...track,
+		framesPerSecond: stats.fps,
+		sourceFramesPerSecond: stats.offeredFps,
+		frameWidth: stats.width,
+		frameHeight: stats.height,
+		sourceFrameWidth: stats.width,
+		sourceFrameHeight: stats.height,
+		encoderImplementation: stats.encoder,
+		encoderAcceleration: stats.hardware ? 'hardware' : 'software',
+		powerEfficientEncoder: stats.hardware,
+		totalEncodeTimeMs: Math.round(stats.encodeMs * (track.framesEncoded ?? 0)),
+		qualityLimitationReason: undefined,
+	};
 }
 
 interface SenderState {

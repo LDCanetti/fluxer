@@ -35,6 +35,7 @@ import type {
 	VoiceEngineV2VoiceStats as VoiceStats,
 	VoiceEngineV2StatsSample as VoiceStatsSample,
 } from '@fluxer/voice_engine_v2/src/protocol/types';
+import {nativeTrackStats} from '@pkgs/livekit-client/src/nativeFrames/NativeFrames';
 
 const logger = new Logger('VoiceEngineV2AppStatsHostAdapter');
 
@@ -477,7 +478,9 @@ async function collectFromStatsSource(
 		const id = `${sourceId}:${report.type}:${report.id}`;
 		activeCounterIds.add(id);
 		tracks.push(
-			buildPerTrackStat({report, sourceId, isOutbound, isInbound, now, rtpCounters, reportsById, midToSenderTrackId}),
+			nativeTrackStats(
+				buildPerTrackStat({report, sourceId, isOutbound, isInbound, now, rtpCounters, reportsById, midToSenderTrackId}),
+			),
 		);
 	}
 	if (!activePair && transportReport?.selectedCandidatePairId) {

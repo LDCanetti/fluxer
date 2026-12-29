@@ -129,6 +129,7 @@ export type VoiceSettingsUpdate = Partial<{
 	screenShareScalabilityMode: ScreenShareScalabilityModePreference;
 	screenShareBitrate: number | null;
 	screenShareCursor: ScreenShareCursor;
+	nativeScreenCapture: boolean;
 	vadThreshold: number;
 	vadAutoSensitivity: boolean;
 
@@ -587,6 +588,7 @@ class VoiceSettings {
 	screenShareScalabilityModePrefV2: ScreenShareScalabilityModePreference = DEFAULT_SCREEN_SHARE_SCALABILITY_MODE;
 	screenShareBitrate: number | null = null;
 	screenShareCursor: ScreenShareCursor = 'auto';
+	nativeScreenCapture = true;
 	vadThreshold = 50;
 	vadAutoSensitivity = true;
 
@@ -792,6 +794,7 @@ class VoiceSettings {
 				'screenShareScalabilityModePrefV2',
 				'screenShareBitrate',
 				'screenShareCursor',
+				'nativeScreenCapture',
 				'vadThreshold',
 				'vadAutoSensitivity',
 
@@ -1271,6 +1274,7 @@ class VoiceSettings {
 			this.screenShareScalabilityMode = validated.screenShareScalabilityMode;
 		if (validated.screenShareBitrate !== undefined) this.screenShareBitrate = validated.screenShareBitrate;
 		if (validated.screenShareCursor !== undefined) this.screenShareCursor = validated.screenShareCursor;
+		if (validated.nativeScreenCapture !== undefined) this.nativeScreenCapture = validated.nativeScreenCapture;
 		if (validated.vadThreshold !== undefined) this.vadThreshold = validated.vadThreshold;
 		if (validated.vadAutoSensitivity !== undefined) this.vadAutoSensitivity = validated.vadAutoSensitivity;
 
@@ -1427,6 +1431,7 @@ class VoiceSettings {
 					? this.screenShareBitrate
 					: validateScreenShareBitrate(data.screenShareBitrate),
 			screenShareCursor: validateScreenShareCursor(data.screenShareCursor ?? this.screenShareCursor),
+			nativeScreenCapture: data.nativeScreenCapture ?? this.nativeScreenCapture,
 			vadThreshold: Math.max(0, Math.min(100, data.vadThreshold ?? this.vadThreshold)),
 			vadAutoSensitivity: data.vadAutoSensitivity ?? this.vadAutoSensitivity,
 

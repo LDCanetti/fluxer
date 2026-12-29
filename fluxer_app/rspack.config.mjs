@@ -722,6 +722,10 @@ export default () => {
 				'assert/strict': BROWSER_ASSERT_STRICT_MODULE,
 				'livekit-client$': path.join(PKGS_DIR, 'livekit-client/src/index.ts'),
 				'livekit-client/e2ee-worker': path.join(PKGS_DIR, 'livekit-client/src/e2ee/worker/e2ee.worker.ts'),
+				'livekit-client/native-frames-worker': path.join(
+					PKGS_DIR,
+					'livekit-client/src/nativeFrames/nativeFrames.worker.ts',
+				),
 				'node:assert/strict': BROWSER_ASSERT_STRICT_MODULE,
 			},
 			extensions: ['.web.tsx', '.web.ts', '.web.jsx', '.web.js', '.tsx', '.ts', '.jsx', '.js', '.json', '.mjs', '.cjs'],

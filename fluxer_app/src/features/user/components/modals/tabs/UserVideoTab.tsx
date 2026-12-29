@@ -40,6 +40,7 @@ import {
 	offeredScreenShareResolution,
 } from '@app/features/voice/components/StreamSettingsMenuContentStateMachine';
 import {showsFluxerVoiceSettings} from '@app/features/voice/engine/fluxer_voice/FluxerVoiceCapture';
+import {supportsNativeScreenCapture} from '@app/features/voice/engine/livekit/LiveKitNativeCapture';
 import ActiveScreenShareSource from '@app/features/voice/state/ActiveScreenShareSource';
 import type VoiceSettings from '@app/features/voice/state/VoiceSettings';
 import type {CameraResolution, LiveVideosChoice} from '@app/features/voice/state/VoiceSettings';
@@ -153,6 +154,14 @@ const SCREEN_SHARE_BITRATE_MBPS_DESCRIPTOR = msg({
 		'Option label of the screen share bitrate select in the video tab. bitrate is a formatted number of megabits per second. Mbps is a technical unit token.',
 });
 
+const NATIVE_CAPTURE_DESCRIPTOR = msg({
+	message: 'Low-overhead screen capture',
+	comment: 'Video settings switch. Turns on screen capture that uses the graphics card instead of the browser engine.',
+});
+const NATIVE_CAPTURE_DESCRIPTION_DESCRIPTOR = msg({
+	message: 'Captures and encodes with your graphics card. Turn this off if a share looks wrong.',
+	comment: 'Description under the low-overhead screen capture switch in the video settings.',
+});
 const SHOW_CURSOR_DESCRIPTOR = msg({
 	message: 'Show cursor',
 	comment: 'Label of the select in the video tab that sets whether the mouse cursor appears in your screen share.',
@@ -537,6 +546,15 @@ export const VideoTab: React.FC<VideoTabProps> = observer(({voiceSettings}) => {
 						controlWidth="small"
 						dataFlx="user.video-tab.select.screen-share-bitrate-change"
 						data-flx="user.user-video-tab.video-tab.compact-combobox-row.screen-share-bitrate-change"
+					/>
+				)}
+				{!fluxerVoiceSettings && supportsNativeScreenCapture() && (
+					<Switch
+						label={i18n._(NATIVE_CAPTURE_DESCRIPTOR)}
+						description={i18n._(NATIVE_CAPTURE_DESCRIPTION_DESCRIPTOR)}
+						value={voiceSettings.nativeScreenCapture}
+						onChange={(value) => VoiceSettingsCommands.update({nativeScreenCapture: value})}
+						data-flx="user.user-video-tab.video-tab.switch.native-screen-capture"
 					/>
 				)}
 				{fluxerVoiceSettings && (

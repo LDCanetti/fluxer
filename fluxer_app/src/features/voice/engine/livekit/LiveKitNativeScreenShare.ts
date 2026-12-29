@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+import {
+	LOCAL_SCREEN_SHARE_WINDOW_PORT_MESSAGE_TYPE,
+	type LocalScreenSharePortResult,
+	type LocalScreenShareRequest,
+	type LocalScreenShareSnapshot,
+	type LocalScreenShareTarget,
+	type LocalScreenShareToApp,
+	type LocalScreenShareToHost,
+} from '@fluxer/desktop_ipc/src/LocalScreenShareContract';
+import type {
+	NativeScreenShare,
+	NativeScreenShareEnvironment,
+	NativeScreenShareRequest,
+	NativeScreenSnapshot,
+	NativeScreenStartErrorKind,
+} from '@fluxer/voice_client/room';
+import {NativeFrames, setNativeFrames} from '@pkgs/livekit-client/src/nativeFrames/NativeFrames';
+import {setPreviewTrack} from '@pkgs/livekit-client/src/nativeFrames/previewTracks';
+
+const PORTS_TIMEOUT_MS = 5000;
+const START_TIMEOUT_MS = 8000;
+const SNAPSHOT_TIMEOUT_MS = 2000;
+const FAILED: NativeScreenStartErrorKind = 'failed';
+const SOURCE_PATTERN = /^(?:screen|window):/;
+
+export interface NativeCaptureConditions {
+	readonly platform: string | undefined;
+	readonly fluxerVoiceRoom: boolean;
+	readonly enabled: boolean;
+	readonly available: boolean;
+	readonly sourceId: string | null | undefined;
+	readonly codecPreference: string;
+	readonly encoderMode: string;
+	readonly h264Allowed: boolean;
+	readonly audioFromChromium: boolean;
+	/** The running share that this capture replaces, if any. */
+	readonly published: {
+		readonly codec: string | undefined;
+		readonly layers: number;
+		readonly backupCodec: boolean;
+	} | null;
+}
+
+/** Why this capture has to be Chromium's, or null when the native engine can do it. */
+export function nativeCaptureBlocker(conditions: NativeCaptureConditions): string | null {
+	const {published} = conditions;
+	if (conditions.platform !== 'win32') return 'not Windows';
+	if (conditions.fluxerVoiceRoom) return 'not a LiveKit call';
+	if (!conditions.enabled) return 'turned off in settings';
+	if (!conditions.available) return 'this desktop app has no native capture';
+	if (!conditions.sourceId || !SOURCE_PATTERN.test(conditions.sourceId)) return 'no screen or window chosen';
+	if (conditions.codecPreference !== 'auto' && conditions.codecPreference !== 'h264') return 'another codec is chosen';
+	if (conditions.encoderMode === 'software') return 'software encoding is chosen';
+	if (!conditions.h264Allowed) return 'H.264 is not allowed here';
+	if (conditions.audioFromChromium) return 'the audio comes from Chromium';
+	if (published !== null && (published.codec !== 'h264' || published.layers !== 1 || published.backupCodec)) {
+		return 'the running share is not a single H.264 stream';
+	}
+	return null;
+}
+
+export interface NativeCapture {
+	readonly sourceId: string;
+	readonly cursor: LocalScreenShareRequest['cursor'];
+	readonly target: LocalScreenShareTarget;
+	readonly sourceSize: {readonly width: number; readonly height: number} | null;
+}
+
+type Placeholder = MediaStreamTrack & {readonly writable: WritableStream<VideoFrame>};
+
+export interface LiveKitNativeScreenSharesDependencies {
+	/** The window that receives the engine's ports. */
+	readonly page: Pick<Window, 'addEventListener' | 'removeEventListener'>;
+	readonly request: (request: LocalScreenShareRequest) => Promise<LocalScreenSharePortResult>;
+	readonly createPlaceholder: () => Placeholder;
+	readonly createShare: (
+		request: NativeScreenShareRequest,
+		environment: NativeScreenShareEnvironment,
+	) => NativeScreenShare;
+	readonly environment: NativeScreenShareEnvironment;
+	/** Captures the running share's source again. Resolves to false when that did not work. */
+	readonly restartWithChromium: () => Promise<boolean>;
+	readonly log: (message: string, detail: Record<string, unknown>) => void;
+}
+
+interface SharePorts {
+	readonly control: MessagePort;
+	readonly video: MessagePort;
+}
+
+/** Captures screens for LiveKit calls with Fluxer's own engine, and leaves the capture to Chromium when that fails. */
+export class LiveKitNativeScreenShares {
+	private armed: NativeCapture | null = null;
+	/** Set when the engine failed, until the user starts another share. */
+	private failed = false;
+
+	constructor(private readonly deps: LiveKitNativeScreenSharesDependencies) {}
+
+	/** Returns false when the engine already failed during this share. */
+	arm(capture: NativeCapture, mode: 'start' | 'switch'): boolean {
+		if (mode === 'start') this.failed = false;
+		this.armed = this.failed ? null : capture;
+		return !this.failed;
+	}
+
+	disarm(): void {
+		this.armed = null;
+	}
+
+	async getDisplayMedia(
+		constraints: DisplayMediaStreamOptions | undefined,
+		chromium: (constraints?: DisplayMediaStreamOptions) => Promise<MediaStream>,
+	): Promise<MediaStream> {
+		const capture = this.armed;
+		this.armed = null;
+		if (capture === null || constraints?.audio) return chromium(constraints);
+		try {
+			return new MediaStream([await this.start(capture)]);
+		} catch (error) {
+			this.failed = true;
+			this.deps.log('Native screen capture did not start, sharing through Chromium', {
+				reason: error instanceof Error ? error.message : String(error),
+			});
+			return chromium(constraints);
+		}
+	}
+
+	private async start(capture: NativeCapture): Promise<MediaStreamTrack> {
+		const {target} = capture;
+		const {control, video} = await this.openPorts({...target, sourceId: capture.sourceId, cursor: capture.cursor});
+		const running = new RunningShare(control, video, capture, this.deps, (reason) => this.replace(running, reason));
+		const timer = setTimeout(() => running.share.settleStart(FAILED, 'no answer from the engine'), START_TIMEOUT_MS);
+		try {
+			await running.share.whenStarted();
+		} catch (error) {
+			running.share.track.stop();
+			throw error;
+		} finally {
+			clearTimeout(timer);
+		}
+		return running.share.track;
+	}
+
+	private async replace(running: RunningShare, reason: string): Promise<void> {
+		this.failed = true;
+		this.deps.log('Native screen capture stopped working, sharing through Chromium', {reason});
+		const replaced = await this.deps.restartWithChromium().catch(() => false);
+		if (!replaced) running.share.endedByHost();
+	}
+
+	/** The ports come in a window message of their own, before or after the answer. */
+	private async openPorts(request: LocalScreenShareRequest): Promise<SharePorts> {
+		const {page} = this.deps;
+		const arrived = new Map<number, SharePorts>();
+		let wanted: {portId: number; resolve: (ports: SharePorts) => void} | null = null;
+		const onMessage = (event: MessageEvent): void => {
+			const message = event.data as {type?: unknown; portId?: unknown} | null;
+			if (event.source !== page || message?.type !== LOCAL_SCREEN_SHARE_WINDOW_PORT_MESSAGE_TYPE) return;
+			const [control, video] = event.ports;
+			if (control === undefined || video === undefined || typeof message.portId !== 'number') return;
+			arrived.set(message.portId, {control, video});
+			if (wanted?.portId === message.portId) wanted.resolve({control, video});
+		};
+		page.addEventListener('message', onMessage as EventListener);
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		try {
+			const result = await this.deps.request(request);
+			if (!result.ok) throw new Error(result.reason);
+			const {portId} = result;
+			return (
+				arrived.get(portId) ??
+				(await new Promise<SharePorts>((resolve, reject) => {
+					wanted = {portId, resolve};
+					timer = setTimeout(() => reject(new Error('the ports did not arrive')), PORTS_TIMEOUT_MS);
+				}))
+			);
+		} finally {
+			clearTimeout(timer);
+			page.removeEventListener('message', onMessage as EventListener);
+		}
+	}
+}
+
+class RunningShare {
+	readonly share: NativeScreenShare;
+	private readonly frames: NativeFrames;
+	private readonly snapshots = new Map<number, (snapshot: NativeScreenSnapshot | null) => void>();
+	private nextSnapshot = 0;
+	private over = false;
+
+	constructor(
+		private readonly control: MessagePort,
+		video: MessagePort,
+		capture: NativeCapture,
+		deps: LiveKitNativeScreenSharesDependencies,
+		private readonly onLost: (reason: string) => void,
+	) {
+		const {target, sourceId, cursor} = capture;
+		const placeholder = deps.createPlaceholder();
+		const preview = deps.environment.createSurface();
+		this.frames = new NativeFrames({
+			port: video,
+			placeholder: placeholder.writable,
+			...fitInside(capture.sourceSize, target),
+			maxBitrateBps: target.bitrateBps,
+		});
+		setNativeFrames(placeholder, this.frames);
+		setPreviewTrack(placeholder, preview.track);
+		this.share = deps.createShare(
+			{
+				sourceId,
+				cursor,
+				fps: target.fps,
+				maxBitrate: target.bitrateBps,
+				maxWidth: target.maxWidth,
+				maxHeight: target.maxHeight,
+				codecs: ['h264'],
+			},
+			{
+				...deps.environment,
+				createSurface: () => ({
+					track: placeholder,
+					paint: (snapshot) => preview.paint(snapshot),
+					present: (frame) => preview.present(frame),
+					dispose: () => {
+						preview.dispose();
+						this.stop();
+					},
+				}),
+			},
+		);
+		control.onmessage = ({data}) => this.receive(data as LocalScreenShareToApp);
+		control.addEventListener('close', () => this.lose('the engine process ended'));
+	}
+
+	private receive(message: LocalScreenShareToApp): void {
+		if (this.over) return;
+		switch (message.kind) {
+			case 'started':
+				this.share.settleStart(null, null);
+				this.share.attach({
+					snapshotScreenFrame: () => this.snapshot(),
+					retargetNativeScreen: ({request}) => this.retarget(request),
+				});
+				break;
+			case 'failed':
+				this.lose(message.detail);
+				break;
+			case 'ended':
+				if (!this.share.endedByHost()) this.lose('the source ended before its first picture');
+				break;
+			case 'stats':
+				this.frames.report(message.stats);
+				// Encoding on the processor would cost the game more than Chromium does.
+				if (!message.stats.hardware) this.lose(`no hardware encoder, only ${message.stats.encoder}`);
+				break;
+			case 'snapshot':
+				this.snapshots.get(message.snapshot.id)?.(readSnapshot(message.snapshot));
+				break;
+		}
+	}
+
+	private lose(reason: string): void {
+		if (this.over) return;
+		if (this.share.started) {
+			this.over = true;
+			this.onLost(reason);
+		} else {
+			this.share.settleStart(FAILED, reason);
+		}
+	}
+
+	private retarget({fps, maxBitrate, maxWidth, maxHeight}: NativeScreenShareRequest): void {
+		this.frames.maxBitrateBps = maxBitrate;
+		this.send({kind: 'retarget', fps, bitrateBps: maxBitrate, maxWidth, maxHeight});
+	}
+
+	private snapshot(): Promise<NativeScreenSnapshot | null> {
+		const id = ++this.nextSnapshot;
+		return new Promise((resolve) => {
+			const answer = (snapshot: NativeScreenSnapshot | null): void => {
+				clearTimeout(timer);
+				this.snapshots.delete(id);
+				resolve(snapshot);
+			};
+			const timer = setTimeout(() => answer(null), SNAPSHOT_TIMEOUT_MS);
+			this.snapshots.set(id, answer);
+			this.send({kind: 'snapshot', id});
+		});
+	}
+
+	private stop(): void {
+		this.over = true;
+		this.frames.close();
+		this.send({kind: 'stop'});
+		this.control.close();
+		for (const answer of [...this.snapshots.values()]) answer(null);
+	}
+
+	private send(message: LocalScreenShareToHost): void {
+		this.control.postMessage(message);
+	}
+}
+
+function readSnapshot({width, height, rgba}: LocalScreenShareSnapshot): NativeScreenSnapshot | null {
+	return rgba ? {width, height, rgba: rgba as Uint8Array<ArrayBuffer>} : null;
+}
+
+/** The engine keeps the source's shape. Its own numbers replace this estimate within a second. */
+function fitInside(
+	source: NativeCapture['sourceSize'],
+	{maxWidth, maxHeight}: LocalScreenShareTarget,
+): {width: number; height: number} {
+	if (source === null) return {width: maxWidth, height: maxHeight};
+	const scale = Math.min(1, maxWidth / source.width, maxHeight / source.height);
+	return {width: Math.round(source.width * scale), height: Math.round(source.height * scale)};
+}

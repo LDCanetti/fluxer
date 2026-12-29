@@ -32,7 +32,7 @@ import {
 	hasFrameMetadataPublishOptions,
 	isFrameMetadataSupported,
 } from '../../frameMetadata/utils.ts';
-import {nativeFramesOf, prepareSender, publishedSize} from '../../nativeFrames/NativeFrames.ts';
+import {nativeFramesOf, nativePublishOptions, prepareSender, publishedSize} from '../../nativeFrames/NativeFrames.ts';
 import type {InternalRoomOptions} from '../../options.ts';
 import type {NonSharedUint8Array} from '../../type-polyfills/non-shared-typed-arrays.ts';
 import TypedPromise from '../../utils/TypedPromise.ts';
@@ -880,6 +880,7 @@ export default class LocalParticipant extends Participant {
 			opts.simulcast = false;
 		}
 
+		Object.assign(opts, nativePublishOptions(track.mediaStreamTrack, opts));
 		if (opts.source) {
 			track.source = opts.source;
 		}

@@ -79,6 +79,7 @@ import {
 import {commitNativeAudioBridgeReplacement} from '@app/features/voice/utils/NativeAudioCaptureBridge';
 import {ScreenShareAudioCaptureError} from '@app/features/voice/utils/ScreenShareAudioCaptureError';
 import {ScreenShareRollbackIncompleteError} from '@app/features/voice/utils/ScreenShareRollbackIncompleteError';
+import {nativeFramesOf} from '@pkgs/livekit-client/src/nativeFrames/NativeFrames';
 
 interface PreparedScreenShare {
 	readonly contentSource: ScreenShareContentSource;
@@ -916,6 +917,7 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 			return false;
 		}
 		const mediaStreamTrack = screenShareTrack.mediaStreamTrack;
+		if (nativeFramesOf(mediaStreamTrack)) return false;
 		if (mediaStreamTrack.readyState !== 'live') {
 			logger.warn('Screen share source track ended before codec republish', {codec});
 			return false;
