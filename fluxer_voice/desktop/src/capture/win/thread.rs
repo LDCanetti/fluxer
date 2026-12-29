@@ -41,6 +41,11 @@ impl Drop for WinRtApartment {
 }
 
 pub(super) fn raise_gpu_thread_priority(device: &IDXGIDevice) -> Result<(), String> {
-    unsafe { device.SetGPUThreadPriority(DXGI_GPU_THREAD_PRIORITY_MAX) }
+    // Spike: SPIKE_GPU_PRIORITY overrides the priority.
+    let priority = std::env::var("SPIKE_GPU_PRIORITY")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(DXGI_GPU_THREAD_PRIORITY_MAX);
+    unsafe { device.SetGPUThreadPriority(priority) }
         .map_err(|error| format!("IDXGIDevice.SetGPUThreadPriority failed: {error}"))
 }

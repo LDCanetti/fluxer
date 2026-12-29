@@ -893,7 +893,9 @@ pub fn encoder_options(encoder: &str, settings: &EncodeSettings) -> Vec<(&'stati
             } else {
                 NVENC_PRESET_BALANCED
             };
-            options.push(("preset", preset.to_owned()));
+            // Spike: SPIKE_NVENC_PRESET overrides the preset.
+            let preset = std::env::var("SPIKE_NVENC_PRESET").unwrap_or_else(|_| preset.to_owned());
+            options.push(("preset", preset));
             options.push(("tune", "ull".to_owned()));
             options.push(("rc", "cbr".to_owned()));
             options.push(("zerolatency", "1".to_owned()));

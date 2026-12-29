@@ -45,6 +45,13 @@ pub const fn screen_frame_interval(frame_rate: u32) -> Duration {
 
 pub fn screen_source_update_interval(frame_interval: Duration) -> Duration {
     assert!(!frame_interval.is_zero());
+    // Spike: SPIKE_UPDATE_PERCENT sets the interval as a share of the frame interval.
+    if let Some(percent) = std::env::var("SPIKE_UPDATE_PERCENT")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+    {
+        return frame_interval * percent / 100;
+    }
     frame_interval / SOURCE_UPDATE_INTERVAL_DIVISOR
 }
 

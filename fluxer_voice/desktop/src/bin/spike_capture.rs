@@ -141,7 +141,12 @@ mod spike {
                 max_height: Some(height),
                 capture_cursor: true,
                 request_borderless: true,
-                encoder: first,
+                // Without an encoder the engine converts to NV12 itself; with NVENC it passes BGRA.
+                encoder: if std::env::var_os("SPIKE_NV12").is_some() {
+                    None
+                } else {
+                    first
+                },
             },
             sink,
             Arc::new(Events),
