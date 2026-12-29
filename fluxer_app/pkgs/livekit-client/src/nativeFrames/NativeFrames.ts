@@ -39,6 +39,11 @@ export class NativeFrames {
 		this.maxBitrateBps = options.maxBitrateBps;
 	}
 
+	/** The connection estimate starts here. Starting it below what the engine sends makes it collapse and climb slowly. */
+	get startBitrateKbps(): number {
+		return Math.round(Math.min(START_BITRATE_BPS / CONNECTION_SHARE, this.maxBitrateBps) / 1000);
+	}
+
 	/** Safe to call again when a reconnect publishes the track a second time: the port moves only once. */
 	useWorker(worker: Worker): void {
 		if (this.worker === worker || this.closed) return;

@@ -168,12 +168,16 @@ function exactBuffer(data: Uint8Array): ArrayBuffer {
 	return data.slice().buffer as ArrayBuffer;
 }
 
-let shade = 0;
+let placeholders = 0;
+
+/** Changes a little each time: a still picture could be skipped, and a jump would make Chromium add a key frame. */
+export function placeholderShade(index: number): number {
+	const step = index % 400;
+	return 16 + (step < 200 ? step : 400 - step);
+}
 
 function makePlaceholder(): VideoFrame {
-	// Changes every time, so Chromium never treats the track as a still picture.
-	shade = (shade + 1) % 200;
-	return new VideoFrame(new Uint8Array((PLACEHOLDER_WIDTH * PLACEHOLDER_HEIGHT * 3) / 2).fill(16 + shade), {
+	return new VideoFrame(new Uint8Array((PLACEHOLDER_WIDTH * PLACEHOLDER_HEIGHT * 3) / 2).fill(placeholderShade(placeholders++)), {
 		format: 'I420',
 		codedWidth: PLACEHOLDER_WIDTH,
 		codedHeight: PLACEHOLDER_HEIGHT,

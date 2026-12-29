@@ -1163,6 +1163,7 @@ export default class LocalParticipant extends Participant {
 							codec: track.codec,
 							maxbr: targetBitrate / 1000,
 							isScreenShare: track.source === Track.Source.ScreenShare,
+							startKbps: opts.nativeFrames?.startBitrateKbps,
 						});
 					}
 				}

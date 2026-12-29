@@ -18,6 +18,7 @@ export interface TrackBitrateInfo {
 	codec: string;
 	maxbr: number;
 	isScreenShare?: boolean;
+	startKbps?: number;
 	stereo?: boolean;
 }
 
@@ -53,6 +54,7 @@ export function applyVideoStartBitrate(
 	codec: string,
 	maxbr: number,
 	isScreenShare = false,
+	startKbps?: number,
 ): number | undefined {
 	if (!msidHasTrack(media, cid)) {
 		return undefined;
@@ -73,6 +75,7 @@ export function applyVideoStartBitrate(
 			Math.min(calculatedStartBitrate, maxScreenShareStartBitrateKbps),
 		);
 	}
+	startBitrate = startKbps ?? startBitrate;
 
 	for (const payload of codecPayloads) {
 		const fmtp = ensureFmtp(media, payload);
@@ -397,6 +400,7 @@ export default class PCTransport extends (EventEmitter as new () => TypedEmitter
 							trackbr.codec,
 							trackbr.maxbr,
 							trackbr.isScreenShare,
+							trackbr.startKbps,
 						);
 						if (codecPayload === undefined) {
 							return false;

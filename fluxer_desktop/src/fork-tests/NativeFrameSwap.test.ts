@@ -8,12 +8,13 @@ import {
 	FrameCryptor,
 } from '../../../fluxer_app/pkgs/livekit-client/src/e2ee/worker/FrameCryptor.ts';
 import {ParticipantKeyHandler} from '../../../fluxer_app/pkgs/livekit-client/src/e2ee/worker/ParticipantKeyHandler.ts';
-import {NativeFrameSwap} from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/NativeFrameSwap.ts';
+import {NativeFrameSwap, placeholderShade} from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/NativeFrameSwap.ts';
 import {
 	NativeFrames,
 	publishedSize,
 	sendBitrate,
 } from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/NativeFrames.ts';
+import {applyVideoStartBitrate} from '../../../fluxer_app/pkgs/livekit-client/src/room/PCTransport.ts';
 
 class FakePort {
 	onmessage: ((event: {data: unknown}) => void) | null = null;
@@ -276,6 +277,16 @@ describe('NativeFrameSwap', () => {
 	});
 });
 
+describe('placeholder picture', () => {
+	it('changes a little every time, so Chromium neither skips it nor sees a new scene', () => {
+		for (let i = 0; i < 1000; i++) {
+			expect(Math.abs(placeholderShade(i + 1) - placeholderShade(i))).toBe(1);
+			expect(placeholderShade(i)).toBeGreaterThanOrEqual(16);
+			expect(placeholderShade(i)).toBeLessThanOrEqual(235);
+		}
+	});
+});
+
 describe('encryption', () => {
 	it("a swapped frame decrypts to the engine's bytes", async () => {
 		const {port, swap} = harness();
@@ -397,6 +408,23 @@ describe('publishing', () => {
 		expect(sendBitrate(undefined, 3_000_000)).toBe(3_000_000);
 		expect(sendBitrate(10_000_000, 13_000_000)).toBe(8_000_000);
 		expect(sendBitrate(50_000_000, 13_000_000)).toBe(13_000_000);
+	});
+
+	it('starts the connection at the bitrate the engine starts with, not the 1.5 Mbps cap for other screen shares', () => {
+		const start = (startKbps?: number) => {
+			const media = {
+				msid: [{id: 'share', appdata: 'share'}],
+				rtp: [{codec: 'H264', payload: 96}],
+				fmtp: [{payload: 96, config: 'packetization-mode=1'}],
+			};
+			applyVideoStartBitrate(media as never, 'share', 'h264', 20_000, true, startKbps);
+			return media.fmtp[0].config;
+		};
+		expect(start()).toContain('x-google-start-bitrate=1500');
+		expect(start(5000)).toContain('x-google-start-bitrate=5000');
+		const {frames} = make();
+		expect(frames.startBitrateKbps).toBe(5000);
+		frames.close();
 	});
 
 	it('sends the new bitrate to the worker every 200 ms', async () => {
