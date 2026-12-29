@@ -6,6 +6,10 @@ import type {NativeFramesMessage} from './nativeFrameSwaps.ts';
 const START_BITRATE_BPS = 4_000_000;
 const CONNECTION_SHARE = 0.8;
 const FOLLOW_MS = 200;
+// The camera and voices share the connection. This much of its limit stays for the screen whatever they send.
+const MIN_CONNECTION_SHARE = 0.1;
+// Averages the other traffic over about a second.
+const OTHER_TRAFFIC_WEIGHT = 0.2;
 
 // The placeholder's own limits must never hold the engine's frames back.
 const CARRIER_BITRATE_SHARE = 1.5;
@@ -98,9 +102,18 @@ export class NativeFrames {
 		this.unfollow();
 		if (this.closed) return;
 		this.sendTarget(sendBitrate(undefined, this.maxBitrateBps));
+		let previous: ConnectionSample | undefined;
+		let othersBps = 0;
 		this.following = setInterval(async () => {
-			const limit = connectionLimit(await sender.getStats().catch(() => undefined));
-			if (limit !== undefined) this.sendTarget(sendBitrate(limit, this.maxBitrateBps));
+			const sample = connectionSample(await sender.getStats().catch(() => undefined));
+			if (sample === undefined) return;
+			const seconds = previous === undefined ? 0 : (sample.atMs - previous.atMs) / 1000;
+			if (previous !== undefined && seconds > 0) {
+				const bps = ((sample.otherBytes - previous.otherBytes) * 8) / seconds;
+				othersBps += (bps - othersBps) * OTHER_TRAFFIC_WEIGHT;
+			}
+			previous = sample;
+			this.sendTarget(sendBitrate(sample.limitBps, this.maxBitrateBps, Math.max(0, othersBps)));
 		}, FOLLOW_MS);
 	}
 
@@ -122,22 +135,39 @@ export class NativeFrames {
 }
 
 /** Sending more than the connection's own estimate is what builds up delay, so this stays below it. */
-export function sendBitrate(connectionLimitBps: number | undefined, maxBitrateBps: number): number {
-	const wanted = connectionLimitBps === undefined ? START_BITRATE_BPS : connectionLimitBps * CONNECTION_SHARE;
+export function sendBitrate(connectionLimitBps: number | undefined, maxBitrateBps: number, othersBps = 0): number {
+	const wanted =
+		connectionLimitBps === undefined
+			? START_BITRATE_BPS
+			: Math.max(connectionLimitBps * CONNECTION_SHARE - othersBps, connectionLimitBps * MIN_CONNECTION_SHARE);
 	return Math.round(Math.min(wanted, maxBitrateBps));
 }
 
-function connectionLimit(stats: RTCStatsReport | undefined): number | undefined {
+interface ConnectionSample {
+	readonly atMs: number;
+	readonly limitBps: number;
+	/** Everything the connection has sent except this share's video. */
+	readonly otherBytes: number;
+}
+
+function connectionSample(stats: RTCStatsReport | undefined): ConnectionSample | undefined {
 	let selected: string | undefined;
 	stats?.forEach((entry) => {
 		if (entry.type === 'transport' && entry.selectedCandidatePairId) selected = entry.selectedCandidatePairId;
 	});
 	if (selected === undefined) return undefined;
-	let limit: number | undefined;
+	let pair: RTCIceCandidatePairStats | undefined;
+	let shareBytes = 0;
 	stats?.forEach((entry) => {
-		if (entry.type === 'candidate-pair' && entry.id === selected) limit = entry.availableOutgoingBitrate;
+		if (entry.type === 'candidate-pair' && entry.id === selected) pair = entry;
+		if (entry.type === 'outbound-rtp') shareBytes += (entry.bytesSent ?? 0) + (entry.headerBytesSent ?? 0);
 	});
-	return limit;
+	if (pair?.availableOutgoingBitrate === undefined) return undefined;
+	return {
+		atMs: pair.timestamp,
+		limitBps: pair.availableOutgoingBitrate,
+		otherBytes: (pair.bytesSent ?? 0) - shareBytes,
+	};
 }
 
 const framesOfTracks = new WeakMap<MediaStreamTrack, NativeFrames>();

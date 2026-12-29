@@ -22,6 +22,8 @@ import {setPreviewTrack} from '@pkgs/livekit-client/src/nativeFrames/previewTrac
 const PORTS_TIMEOUT_MS = 5000;
 const START_TIMEOUT_MS = 8000;
 const SNAPSHOT_TIMEOUT_MS = 2000;
+const TAKEOVER_TRIES = 3;
+const TAKEOVER_RETRY_MS = 1000;
 const FAILED: NativeScreenStartErrorKind = 'failed';
 const SOURCE_PATTERN = /^(?:screen|window):/;
 
@@ -80,8 +82,11 @@ export interface LiveKitNativeScreenSharesDependencies {
 		environment: NativeScreenShareEnvironment,
 	) => NativeScreenShare;
 	readonly environment: NativeScreenShareEnvironment;
-	/** Captures the running share's source again. Resolves to false when that did not work. */
-	readonly restartWithChromium: () => Promise<boolean>;
+	/**
+	 * Captures the running share's source again, after any change to the share that is still under way. Asks right
+	 * before that whether it is still needed. Resolves to false when the share still has no working capture.
+	 */
+	readonly restartWithChromium: (stillNeeded: () => boolean) => Promise<boolean>;
 	readonly log: (message: string, detail: Record<string, unknown>) => void;
 }
 
@@ -144,10 +149,18 @@ export class LiveKitNativeScreenShares {
 	}
 
 	private async replace(running: RunningShare, reason: string): Promise<void> {
-		this.failed = true;
 		this.deps.log('Native screen capture stopped working, sharing through Chromium', {reason});
-		const replaced = await this.deps.restartWithChromium().catch(() => false);
-		if (!replaced) running.share.endedByHost();
+		const stillNeeded = (): boolean => {
+			if (running.stopped) return false;
+			this.failed = true;
+			return true;
+		};
+		for (let tries = 1; !running.stopped; tries++) {
+			if (await this.deps.restartWithChromium(stillNeeded).catch(() => false)) return;
+			if (tries === TAKEOVER_TRIES) break;
+			await new Promise((resolve) => setTimeout(resolve, TAKEOVER_RETRY_MS));
+		}
+		if (!running.stopped) running.share.endedByHost();
 	}
 
 	/** The ports come in a window message of their own, before or after the answer. */
@@ -189,6 +202,8 @@ class RunningShare {
 	private readonly snapshots = new Map<number, (snapshot: NativeScreenSnapshot | null) => void>();
 	private nextSnapshot = 0;
 	private over = false;
+	/** The app no longer uses this share's track. */
+	stopped = false;
 
 	constructor(
 		private readonly control: MessagePort,
@@ -293,6 +308,7 @@ class RunningShare {
 
 	private stop(): void {
 		this.over = true;
+		this.stopped = true;
 		this.frames.close();
 		this.send({kind: 'stop'});
 		this.control.close();

@@ -49,7 +49,8 @@ export class LocalScreenShareLauncher {
 		const generation = ++this.generation;
 		if (!(await this.deps.nativeAvailable())) return {ok: false, reason: 'unavailable'};
 		if (generation !== this.generation) return {ok: false, reason: 'replaced'};
-		this.end(this.current);
+		// The running share stays on air until the app has the next one, and then stops it.
+		for (const share of this.live) if (share !== this.current) this.end(share);
 
 		let child: LocalScreenShareProcess;
 		try {
@@ -86,7 +87,7 @@ export class LocalScreenShareLauncher {
 
 	stop(): void {
 		this.generation++;
-		this.end(this.current);
+		for (const share of this.live) this.end(share);
 	}
 
 	private end(share: RunningShare | null): void {

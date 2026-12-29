@@ -95,7 +95,9 @@ import {
 
 const logger = new Logger('ScreenShareStartFlow');
 
-installNativeCapture(() => restartActiveScreenShareCapture());
+installNativeCapture((stillNeeded) =>
+	scheduleConfiguredScreenShareMutation(async () => (stillNeeded() ? restartActiveScreenShareCapture() : true)),
+);
 
 type LinuxNativeAudioRule = NonNullable<NativeAudioStartOptions['linuxRule']>;
 

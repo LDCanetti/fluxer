@@ -37,7 +37,7 @@ export function supportsNativeScreenCapture(): boolean {
 /**
  * Has to run before native audio wraps getDisplayMedia, because that adds its audio track to the stream made here.
  */
-export function installNativeCapture(restartWithChromium: () => Promise<boolean>): void {
+export function installNativeCapture(restartWithChromium: (stillNeeded: () => boolean) => Promise<boolean>): void {
 	const api = nativeCaptureApi();
 	if (shares !== null || api === null || !supportsNativeScreenCapture()) return;
 	if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getDisplayMedia) return;

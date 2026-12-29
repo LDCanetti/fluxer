@@ -250,11 +250,15 @@ describe('LocalScreenShareLauncher', () => {
 		expect(processes[0].posted).toEqual([{type: 'localScreenShare', request: REQUEST}]);
 	});
 
-	it('a second share stops the first', async () => {
+	it('keeps the running share alive while the next one starts, and never more than those two', async () => {
 		const {launcher, processes, link} = launcherHarness();
 		await launcher.request(link(), REQUEST);
 		await launcher.request(link(), REQUEST);
-		expect(processes.map((child) => child.killed)).toEqual([true, false]);
+		expect(processes.map((child) => child.killed)).toEqual([false, false]);
+		await launcher.request(link(), REQUEST);
+		expect(processes.map((child) => child.killed)).toEqual([true, false, false]);
+		launcher.stop();
+		expect(processes.map((child) => child.killed)).toEqual([true, true, true]);
 	});
 
 	it('stops when the window reloads or the app quits', async () => {
@@ -263,6 +267,7 @@ describe('LocalScreenShareLauncher', () => {
 		await launcher.request(first, REQUEST);
 		first.reload();
 		expect(processes[0].killed).toBe(true);
+		processes[0].exit();
 		await launcher.request(link(), REQUEST);
 		launcher.stop();
 		expect(processes[1].killed).toBe(true);

@@ -79,7 +79,10 @@ function harness() {
 	const chromium = new FakeStream([new FakeTrack()]);
 	const original = vi.fn(async () => chromium);
 	const log = vi.fn();
-	const restart = vi.fn(async () => true);
+	const restart = vi.fn(async (stillNeeded: () => boolean) => {
+		stillNeeded();
+		return true;
+	});
 	const preview = new FakeTrack();
 	const environment: NativeScreenShareEnvironment = {
 		createSurface: () => ({
@@ -283,7 +286,43 @@ describe('LiveKitNativeScreenShares', () => {
 		track.addEventListener('ended', ended);
 		control.die();
 		await vi.advanceTimersByTimeAsync(0);
+		// Another change to the share can be in the way for a moment.
+		expect(ended).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(restart).toHaveBeenCalledTimes(3);
 		expect(ended).toHaveBeenCalledTimes(1);
+	});
+
+	it('takes over at the second try when another change was in the way', async () => {
+		const {start, restart} = harness();
+		restart.mockResolvedValueOnce(false);
+		const {control, track} = await start();
+		control.die();
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(restart).toHaveBeenCalledTimes(2);
+		expect(track.readyState).toBe('live');
+	});
+
+	it('does not take over when the old engine dies during a switch to another source', async () => {
+		const {native, start, restart, shares, capture} = harness();
+		const queued: Array<() => boolean> = [];
+		restart.mockImplementation(async (stillNeeded) => {
+			queued.push(stillNeeded);
+			return true;
+		});
+		const first = await start();
+		native.arm(CAPTURE, 'switch');
+		const pending = capture();
+		await vi.advanceTimersByTimeAsync(0);
+		first.control.die();
+		shares[1].control.receive({kind: 'started'});
+		const second = (await pending).getVideoTracks()[0];
+		first.track.stop();
+		// The queue gets to the takeover only now, after the switch.
+		expect(queued.map((stillNeeded) => stillNeeded())).toEqual([false]);
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(second.readyState).toBe('live');
+		expect(native.arm(CAPTURE, 'switch')).toBe(true);
 	});
 
 	it('does not restart a share that the user stopped', async () => {

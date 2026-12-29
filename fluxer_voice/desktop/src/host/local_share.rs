@@ -859,10 +859,16 @@ mod tests {
     }
 
     #[test]
-    fn local_share_update_interval_is_ninety_percent() {
+    fn local_share_update_interval_keeps_up_at_every_refresh_rate() {
         use crate::video::format::{local_share_update_interval, screen_source_update_interval};
         let frame = Duration::from_micros(16_667);
-        assert_eq!(local_share_update_interval(frame).as_millis(), 15);
+        let wanted = local_share_update_interval(frame);
+        for refresh_rate in [60, 75, 90, 100, 120, 144, 165, 175, 240, 360] {
+            // Windows delivers at the first refresh after the interval.
+            let refresh = Duration::from_micros(1_000_000 / refresh_rate);
+            let refreshes = wanted.as_nanos().div_ceil(refresh.as_nanos());
+            assert!(refresh.as_nanos() * refreshes <= frame.as_nanos());
+        }
         assert_eq!(screen_source_update_interval(frame), frame / 4);
     }
 }

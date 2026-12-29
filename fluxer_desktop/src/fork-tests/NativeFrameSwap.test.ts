@@ -574,6 +574,9 @@ describe('publishing', () => {
 		expect(sendBitrate(undefined, 3_000_000)).toBe(3_000_000);
 		expect(sendBitrate(10_000_000, 13_000_000)).toBe(8_000_000);
 		expect(sendBitrate(50_000_000, 13_000_000)).toBe(13_000_000);
+		// Whatever else the connection carries comes off, but the share never stops completely.
+		expect(sendBitrate(10_000_000, 13_000_000, 3_000_000)).toBe(5_000_000);
+		expect(sendBitrate(2_000_000, 13_000_000, 3_000_000)).toBe(200_000);
 	});
 
 	it('starts the connection at the bitrate the engine starts with, not the 1.5 Mbps cap for other screen shares', () => {
@@ -609,6 +612,20 @@ describe('publishing', () => {
 		prepareSender(rtpSender as never, track as never, true);
 		await vi.advanceTimersByTimeAsync(250);
 		expect(worker.posted.at(-1)?.message).toMatchObject({kind: 'nativeFramesTarget', data: {bitrateBps: 8_000_000}});
+		// A camera on the same connection sends 3 Mbps next to the share's 5.
+		const pair = stats.get('pair') as Record<string, unknown>;
+		const sample = {pair, video: {type: 'outbound-rtp', id: 'video', bytesSent: 0, headerBytesSent: 0}};
+		stats.set('video', sample.video);
+		Object.assign(pair, {timestamp: 0, bytesSent: 0});
+		for (let step = 1; step <= 25; step++) {
+			await vi.advanceTimersByTimeAsync(200);
+			Object.assign(pair, {timestamp: step * 200, bytesSent: step * 200_000});
+			Object.assign(sample.video, {bytesSent: step * 120_000, headerBytesSent: step * 5_000});
+		}
+		await vi.advanceTimersByTimeAsync(200);
+		const {bitrateBps} = (worker.posted[worker.posted.length - 1].message as {data: {bitrateBps: number}}).data;
+		expect(bitrateBps).toBeGreaterThan(4_900_000);
+		expect(bitrateBps).toBeLessThan(5_200_000);
 		frames.close();
 		const sent = worker.posted.length;
 		await vi.advanceTimersByTimeAsync(1000);
