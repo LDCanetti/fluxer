@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import {
+	DISCOVERY_REFRESH_INTERVAL_MS,
+	DISCOVERY_STARTUP_DELAY_MS,
+	DiscoveryRefreshTimes,
+} from '@app/features/app/components/layout/app_layout/nagbars/DiscoveryRefreshTimes';
+import {
 	isInstanceNoticeLive,
 	nextInstanceNoticeChangeAt,
 } from '@app/features/app/components/layout/app_layout/nagbars/InstanceNoticeSchedule';
@@ -13,10 +18,9 @@ import {useEffect, useState} from 'react';
 
 const DISMISS_KEY_PREFIX = 'fluxer_instance_notice_dismissed:';
 const LONGEST_TIMER_MS = 24 * 60 * 60 * 1000;
-const NOTICE_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 
 const logger = new Logger('InstanceNotice');
-let lastNoticeRefreshAt = Date.now();
+const refreshTimes = new DiscoveryRefreshTimes(Date.now());
 
 function discoveryNeedsRefresh(): boolean {
 	const features = RuntimeConfig.getSnapshotOrNull()?.features;
@@ -24,10 +28,9 @@ function discoveryNeedsRefresh(): boolean {
 }
 
 function refreshInstanceNoticeIfStale(now: number = Date.now()): void {
-	if (now - lastNoticeRefreshAt < NOTICE_REFRESH_INTERVAL_MS) return;
 	if (document.visibilityState !== 'visible') return;
 	if (!discoveryNeedsRefresh()) return;
-	lastNoticeRefreshAt = now;
+	if (!refreshTimes.take(now)) return;
 	RuntimeConfig.revalidateDiscovery().catch((error: unknown) => {
 		logger.warn('Instance notice refresh failed', error);
 	});
@@ -38,10 +41,15 @@ export function useInstanceNoticeRefresh(): void {
 		const refresh = () => refreshInstanceNoticeIfStale();
 		document.addEventListener('visibilitychange', refresh);
 		window.addEventListener('focus', refresh);
-		const timer = window.setInterval(refresh, NOTICE_REFRESH_INTERVAL_MS);
+		let timer: number | undefined;
+		const startupTimer = window.setTimeout(() => {
+			refresh();
+			timer = window.setInterval(refresh, DISCOVERY_REFRESH_INTERVAL_MS);
+		}, DISCOVERY_STARTUP_DELAY_MS);
 		return () => {
 			document.removeEventListener('visibilitychange', refresh);
 			window.removeEventListener('focus', refresh);
+			window.clearTimeout(startupTimer);
 			window.clearInterval(timer);
 		};
 	}, []);
