@@ -283,6 +283,25 @@ describe('LocalScreenShareLauncher', () => {
 		expect(priorities.at(-1)).toEqual([]);
 	});
 
+	it('asks for priority again once the engine uses the GPU, because Windows refuses it before that', async () => {
+		vi.useFakeTimers();
+		try {
+			const {launcher, processes, priorities, link} = launcherHarness();
+			await launcher.request(link(), REQUEST);
+			await vi.advanceTimersByTimeAsync(0);
+			expect(priorities).toEqual([[101]]);
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(priorities.length).toBeGreaterThan(2);
+			expect(priorities.at(-1)).toEqual([101]);
+			processes[0].exit();
+			const reported = priorities.length;
+			await vi.advanceTimersByTimeAsync(20_000);
+			expect(priorities).toHaveLength(reported);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it('tells the engine where the chosen screen is, because it numbers screens in its own order', async () => {
 		const {launcher, processes, link} = launcherHarness();
 		const request = {...REQUEST, sourceId: 'screen:1:0'};

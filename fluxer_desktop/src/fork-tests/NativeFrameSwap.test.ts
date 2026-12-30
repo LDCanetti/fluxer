@@ -12,8 +12,8 @@ import {placeholderShade} from '../../../fluxer_app/pkgs/livekit-client/src/nati
 import {
 	encryptedFeed,
 	NativeFrames,
+	nativeSize,
 	prepareSender,
-	publishedSize,
 	replaceSenderTrack,
 	sendBitrate,
 	setNativeFrames,
@@ -457,9 +457,9 @@ describe('publishing', () => {
 	it("announces the engine's size instead of the placeholder's", () => {
 		const {frames} = make();
 		const track = {};
-		expect(publishedSize(track as never, {width: 1280, height: 720})).toEqual({width: 1280, height: 720});
+		expect(nativeSize(track as never)).toBeUndefined();
 		setNativeFrames(track as never, frames);
-		expect(publishedSize(track as never, {width: 128, height: 72})).toEqual({width: 3440, height: 1440});
+		expect(nativeSize(track as never)).toEqual({width: 3440, height: 1440});
 		frames.close();
 	});
 

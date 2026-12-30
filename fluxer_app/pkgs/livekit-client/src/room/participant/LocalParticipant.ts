@@ -32,7 +32,7 @@ import {
 	hasFrameMetadataPublishOptions,
 	isFrameMetadataSupported,
 } from '../../frameMetadata/utils.ts';
-import {nativeFramesOf, nativePublishOptions, prepareSender, publishedSize} from '../../nativeFrames/NativeFrames.ts';
+import {nativeFramesOf, nativePublishOptions, nativeSize, prepareSender} from '../../nativeFrames/NativeFrames.ts';
 import type {InternalRoomOptions} from '../../options.ts';
 import type {NonSharedUint8Array} from '../../type-polyfills/non-shared-typed-arrays.ts';
 import TypedPromise from '../../utils/TypedPromise.ts';
@@ -1038,7 +1038,7 @@ export default class LocalParticipant extends Participant {
 		if (track.kind === Track.Kind.Video) {
 			let dims: Track.Dimensions;
 			try {
-				dims = await track.waitForDimensions();
+				dims = nativeSize(track.mediaStreamTrack) ?? (await track.waitForDimensions());
 			} catch (_e) {
 				const defaultRes = this.roomOptions.videoCaptureDefaults?.resolution ?? VideoPresets.h720.resolution;
 				dims = {
@@ -1050,7 +1050,6 @@ export default class LocalParticipant extends Participant {
 					dims,
 				});
 			}
-			dims = publishedSize(track.mediaStreamTrack, dims);
 			req.width = dims.width;
 			req.height = dims.height;
 			if (isLocalVideoTrack(track)) {

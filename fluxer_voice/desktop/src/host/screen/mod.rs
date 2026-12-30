@@ -35,12 +35,12 @@ use crate::preview::{SurfaceChannel, surface::SurfaceError};
 use crate::video::codec::EncodePath;
 use crate::video::encode::gpu::{FrameRoute, GpuFrameSource, Residency, feedback_for, route};
 use crate::video::encode::{
-    EncodeError, EncodeInput, EncodedUnit, EncoderMode, Nv12Frame, OpenRequest, ScreenEncoder,
-    open_screen_encoder,
+    Candidate, EncodeError, EncodeInput, EncodedUnit, EncoderMode, Nv12Frame, OpenRequest,
+    ScreenEncoder, open_candidate, open_screen_encoder,
 };
 use crate::video::format::{FramePacer, MAX_SCREEN_FRAME_RATE, screen_frame_interval};
 use crate::video::gpu_scheduling::GpuSchedulingReport;
-use crate::video::hw_probe::{Backend, hardware_encoders};
+use crate::video::hw_probe::{Backend, first_hardware_encoder, hardware_encoders};
 use crate::video::lease::ColorMetadata;
 use crate::video::stepdown::{
     Adaptation, EncodeFormat, PressureStepDown, StepDown, pressure_frame_rate,
@@ -397,11 +397,35 @@ pub trait EncoderFactory: Send {
 
 #[derive(Debug, Default)]
 pub struct HardwareFirst {
+    /// Opens the first encoder that works before it looks at all of them.
+    quick: bool,
     failed: Vec<(Backend, VideoRtpCodec)>,
+}
+
+impl HardwareFirst {
+    pub fn quick() -> Self {
+        Self {
+            quick: true,
+            failed: Vec::new(),
+        }
+    }
 }
 
 impl EncoderFactory for HardwareFirst {
     fn open(&mut self, request: OpenRequest) -> Result<Box<dyn ScreenEncoder>, EncodeError> {
+        if self.quick
+            && self.failed.is_empty()
+            && request.mode != EncoderMode::Software
+            && let Some(row) = first_hardware_encoder(request.codec)
+        {
+            let candidate = Candidate {
+                encoder: row.encoder,
+                backend: row.backend,
+            };
+            if let Ok(encoder) = open_candidate(&candidate, request) {
+                return Ok(encoder);
+            }
+        }
         open_screen_encoder(request, hardware_encoders(), &self.failed)
     }
 

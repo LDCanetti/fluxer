@@ -13,7 +13,6 @@ use crate::host::local_share::{
 };
 use crate::host::protocol::ScreenCursor;
 use crate::host::screen::{HardwareFirst, PlatformCapture};
-use crate::video::hw_probe::start_hardware_probe;
 
 /// Half a second at 60 fps. A reader further behind than this gets a gap and a key frame instead of old video.
 const FRAMES_QUEUED_MAX: usize = 30;
@@ -213,7 +212,6 @@ impl LocalScreenShare {
             }
             None => request.source_id,
         };
-        start_hardware_probe();
         let queued = Arc::new(AtomicUsize::new(0));
         let delivered = Arc::clone(&queued);
         let on_frame: FrameCallback = on_frame
@@ -242,7 +240,7 @@ impl LocalScreenShare {
                 },
                 cursor: request.cursor,
             },
-            Box::new(|| Box::new(HardwareFirst::default())),
+            Box::new(|| Box::new(HardwareFirst::quick())),
             Arc::new(JsSink {
                 on_frame,
                 on_notice,

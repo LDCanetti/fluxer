@@ -357,6 +357,35 @@ pub fn hardware_encoders() -> &'static HardwareEncoders {
     HARDWARE_PROBE.encoders_with(HardwareEncoders::detect)
 }
 
+/// The first encoder in `plan` that works. It leaves the ones after it alone, because trying them all takes over a
+/// second.
+fn first_working(
+    plan: &[ProbeRow],
+    codec: VideoRtpCodec,
+    mut works: impl FnMut(ProbeRow) -> bool,
+) -> Option<ProbeRow> {
+    plan.iter()
+        .copied()
+        .filter(|row| row.codec == codec)
+        .find(|&row| works(row))
+}
+
+/// The hardware encoder that `hardware_encoders` would list first, found without checking the others.
+pub fn first_hardware_encoder(codec: VideoRtpCodec) -> Option<ProbeRow> {
+    static FOUND: Mutex<Option<HashMap<VideoRtpCodec, Option<ProbeRow>>>> = Mutex::new(None);
+    *FOUND
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(HashMap::new)
+        .entry(codec)
+        .or_insert_with(|| {
+            first_working(&current_plan(), codec, |row| {
+                (row.backend == Backend::VideoToolbox || encoder_present(row.encoder))
+                    && confirm(row)
+            })
+        })
+}
+
 pub fn settle_hardware_probe() -> SettledHardware<'static> {
     HARDWARE_PROBE.settle_with(HardwareEncoders::detect)
 }
@@ -413,4 +442,22 @@ fn confirm(row: ProbeRow) -> bool {
     };
     let encoder: &mut dyn ScreenEncoder = &mut encoder;
     encode_synthetic_keyframe(encoder).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_search_for_an_encoder_stops_at_the_first_that_works() {
+        let plan = probe_plan(TargetOs::Windows, TargetArch::X86_64);
+        let mut tried = Vec::new();
+        let found = first_working(&plan, VideoRtpCodec::H264, |row| {
+            tried.push(row.encoder);
+            row.backend == Backend::Amf
+        });
+        assert_eq!(found.map(|row| row.encoder), Some("h264_amf"));
+        assert_eq!(tried, ["h264_nvenc", "h264_amf"]);
+        assert_eq!(first_working(&plan, VideoRtpCodec::H264, |_| false), None);
+    }
 }

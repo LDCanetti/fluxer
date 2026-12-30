@@ -31,8 +31,12 @@ export interface LocalScreenShareLauncherDependencies {
 	readonly processesChanged: (processIds: ReadonlyArray<number>, exitedProcessIds: ReadonlyArray<number>) => void;
 }
 
+/** Windows refuses GPU priority to a process that does not use the GPU yet, which takes the engine about a second. */
+const PRIORITY_RETRIES_MS = [1000, 2000, 4000];
+
 interface RunningShare {
 	readonly process: LocalScreenShareProcess;
+	readonly timers: Array<ReturnType<typeof setTimeout>>;
 	watcher: {dispose(): void} | null;
 	processId: number | null;
 	exited: boolean;
@@ -68,16 +72,18 @@ export class LocalScreenShareLauncher {
 		} catch {
 			return {ok: false, reason: 'fork_failed'};
 		}
-		const share: RunningShare = {process: child, watcher: null, processId: null, exited: false};
+		const share: RunningShare = {process: child, timers: [], watcher: null, processId: null, exited: false};
 		this.current = share;
 		this.live.add(share);
 		child.onSpawn(() => {
 			if (share.exited) return;
 			share.processId = child.pid();
 			this.reportProcesses([]);
+			for (const delay of PRIORITY_RETRIES_MS) share.timers.push(setTimeout(() => this.reportProcesses([]), delay));
 		});
 		child.onExit(() => {
 			share.exited = true;
+			for (const timer of share.timers) clearTimeout(timer);
 			share.watcher?.dispose();
 			this.live.delete(share);
 			if (this.current === share) this.current = null;

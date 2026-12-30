@@ -97,7 +97,7 @@ interface SharePorts {
 
 /** Captures screens for LiveKit calls with Fluxer's own engine, and leaves the capture to Chromium when that fails. */
 export class LiveKitNativeScreenShares {
-	private armed: NativeCapture | null = null;
+	private armed: {readonly capture: NativeCapture; readonly mode: 'start' | 'switch'} | null = null;
 	/** Set when the engine failed, until the user starts another share. */
 	private failed = false;
 
@@ -106,7 +106,7 @@ export class LiveKitNativeScreenShares {
 	/** Returns false when the engine already failed during this share. */
 	arm(capture: NativeCapture, mode: 'start' | 'switch'): boolean {
 		if (mode === 'start') this.failed = false;
-		this.armed = this.failed ? null : capture;
+		this.armed = this.failed ? null : {capture, mode};
 		return !this.failed;
 	}
 
@@ -118,11 +118,11 @@ export class LiveKitNativeScreenShares {
 		constraints: DisplayMediaStreamOptions | undefined,
 		chromium: (constraints?: DisplayMediaStreamOptions) => Promise<MediaStream>,
 	): Promise<MediaStream> {
-		const capture = this.armed;
+		const {armed} = this;
 		this.armed = null;
-		if (capture === null || constraints?.audio) return chromium(constraints);
+		if (armed === null || constraints?.audio) return chromium(constraints);
 		try {
-			return new MediaStream([await this.start(capture)]);
+			return new MediaStream([await this.start(armed.capture, armed.mode)]);
 		} catch (error) {
 			this.failed = true;
 			this.deps.log('Native screen capture did not start, sharing through Chromium', {
@@ -132,18 +132,20 @@ export class LiveKitNativeScreenShares {
 		}
 	}
 
-	private async start(capture: NativeCapture): Promise<MediaStreamTrack> {
+	/**
+	 * A new share goes on air at once and gets its pictures when the engine has them, so that the user is not kept
+	 * waiting. A switch waits for the engine, so that viewers keep the old picture until then.
+	 */
+	private async start(capture: NativeCapture, mode: 'start' | 'switch'): Promise<MediaStreamTrack> {
 		const {target} = capture;
 		const {control, video} = await this.openPorts({...target, sourceId: capture.sourceId, cursor: capture.cursor});
 		const running = new RunningShare(control, video, capture, this.deps, (reason) => this.replace(running, reason));
-		const timer = setTimeout(() => running.share.settleStart(FAILED, 'no answer from the engine'), START_TIMEOUT_MS);
+		if (mode === 'start') running.share.settleStart(null, null);
 		try {
 			await running.share.whenStarted();
 		} catch (error) {
 			running.share.track.stop();
 			throw error;
-		} finally {
-			clearTimeout(timer);
 		}
 		return running.share.track;
 	}
@@ -202,6 +204,9 @@ class RunningShare {
 	private readonly snapshots = new Map<number, (snapshot: NativeScreenSnapshot | null) => void>();
 	private nextSnapshot = 0;
 	private over = false;
+	/** The engine has its first picture. */
+	private live = false;
+	private readonly startTimer = setTimeout(() => this.lose('no answer from the engine'), START_TIMEOUT_MS);
 	/** The app no longer uses this share's track. */
 	stopped = false;
 
@@ -254,6 +259,8 @@ class RunningShare {
 		if (this.over) return;
 		switch (message.kind) {
 			case 'started':
+				this.live = true;
+				clearTimeout(this.startTimer);
 				this.share.settleStart(null, null);
 				this.share.attach({
 					snapshotScreenFrame: () => this.snapshot(),
@@ -264,7 +271,7 @@ class RunningShare {
 				this.lose(message.detail);
 				break;
 			case 'ended':
-				if (!this.share.endedByHost()) this.lose('the source ended before its first picture');
+				if (!this.live || !this.share.endedByHost()) this.lose('the source ended before its first picture');
 				break;
 			case 'stats':
 				this.frames.report(message.stats);
@@ -279,6 +286,7 @@ class RunningShare {
 
 	private lose(reason: string): void {
 		if (this.over) return;
+		clearTimeout(this.startTimer);
 		if (this.share.started) {
 			this.over = true;
 			this.onLost(reason);
@@ -307,6 +315,7 @@ class RunningShare {
 	}
 
 	private stop(): void {
+		clearTimeout(this.startTimer);
 		this.over = true;
 		this.stopped = true;
 		this.frames.close();

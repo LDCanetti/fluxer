@@ -183,9 +183,10 @@ export function nativeFramesOf(track: MediaStreamTrack): NativeFrames | undefine
 	return framesOfTracks.get(track);
 }
 
-export function publishedSize(track: MediaStreamTrack, size: Size): Size {
+/** A placeholder has no size of its own before its first picture, so nobody should wait for one. */
+export function nativeSize(track: MediaStreamTrack): Size | undefined {
 	const frames = nativeFramesOf(track);
-	return frames ? {width: frames.width, height: frames.height} : size;
+	return frames && {width: frames.width, height: frames.height};
 }
 
 /** One H.264 layer, whatever was asked for: the engine makes nothing else. */

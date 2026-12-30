@@ -18,9 +18,9 @@ use crate::preview::surface::{PreviewHold, SurfaceLayout, SurfacePixelFormat};
 use crate::preview::win::{D3d11Readback, SharedNv12Frame};
 use crate::video::encode::d3d11::D3d11Frame;
 use crate::video::encode::gpu::GpuFrameSource;
-use crate::video::encode::{EncodeInput, Nv12Frame, candidates};
+use crate::video::encode::{EncodeInput, EncoderMode, Nv12Frame, candidates};
 use crate::video::gpu_scheduling::{GpuSchedulingReport, process_scheduling_class};
-use crate::video::hw_probe::{Backend, hardware_encoders};
+use crate::video::hw_probe::{Backend, first_hardware_encoder, hardware_encoders};
 use crate::video::lease::{ColorMetadata, D3d11Nv12Texture, FrameLease, FrameMailbox, PixelFormat};
 
 pub struct WindowsFrame {
@@ -142,6 +142,12 @@ impl ScreenFrame for WindowsFrame {
 
 fn first_encoder(request: &ScreenRequest) -> Option<Backend> {
     let codec = request.encodable_codecs().into_iter().next()?;
+    if request.local_share
+        && request.encoder_mode != EncoderMode::Software
+        && let Some(row) = first_hardware_encoder(codec)
+    {
+        return Some(row.backend);
+    }
     candidates(codec, hardware_encoders(), request.encoder_mode, &[])
         .first()
         .map(|candidate| candidate.backend)

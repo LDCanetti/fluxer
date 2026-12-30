@@ -5,8 +5,8 @@ import {
 	carrierTarget,
 	nativeFramesOf,
 	nativePublishOptions,
+	nativeSize,
 	nativeTrackStats,
-	publishedSize,
 } from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/NativeFrames.ts';
 import {previewTrackOf} from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/previewTracks.ts';
 import {
@@ -232,12 +232,62 @@ describe('LiveKitNativeScreenShares', () => {
 		expect(shares).toHaveLength(0);
 	});
 
+	it('hands over the track at once, while the engine is still starting', async () => {
+		const {native, capture, shares, original, restart} = harness();
+		native.arm(CAPTURE, 'start');
+		const stream = await capture();
+		expect(nativeFramesOf(stream.getVideoTracks()[0] as never)).toBeDefined();
+		shares[0].control.receive({kind: 'started'});
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(original).not.toHaveBeenCalled();
+		expect(restart).not.toHaveBeenCalled();
+	});
+
+	it.each(['failed', 'died', 'ended', 'silent'])(
+		'lets Chromium take over when the engine does not get to its first picture (%s)',
+		async (how) => {
+			const {native, capture, shares, restart, log, chromium} = harness();
+			native.arm(CAPTURE, 'start');
+			const track = (await capture()).getVideoTracks()[0];
+			const ended = vi.fn();
+			track.addEventListener('ended', ended);
+			if (how === 'failed') shares[0].control.receive({kind: 'failed', detail: 'no encoder'});
+			if (how === 'died') shares[0].control.die();
+			if (how === 'ended') shares[0].control.receive({kind: 'ended'});
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(restart).toHaveBeenCalledTimes(1);
+			expect(log).toHaveBeenCalledTimes(1);
+			expect(ended).not.toHaveBeenCalled();
+			native.arm(CAPTURE, 'switch');
+			expect(await capture()).toBe(chromium);
+		},
+	);
+
+	it('forgets a share that is stopped before its first picture', async () => {
+		const {native, capture, shares, restart} = harness();
+		native.arm(CAPTURE, 'start');
+		(await capture()).getVideoTracks()[0].stop();
+		shares[0].control.die();
+		await vi.advanceTimersByTimeAsync(10_000);
+		expect(shares[0].control.closed).toBe(true);
+		expect(restart).not.toHaveBeenCalled();
+	});
+
+	it('knows the size of a native share without waiting for a picture', async () => {
+		const {native, capture} = harness();
+		native.arm(CAPTURE, 'start');
+		const track = (await capture()).getVideoTracks()[0];
+		expect(nativeSize(track as never)).toEqual({width: 3440, height: 1440});
+		expect(nativeSize(new FakeTrack() as never)).toBeUndefined();
+	});
+
+	// A switch waits, so that viewers keep the old picture until the new one is there.
 	it.each(['refused', 'failed', 'died', 'silent'])(
-		'falls back to Chromium when capture fails to start (%s)',
+		'falls back to Chromium when a switch fails to start (%s)',
 		async (how) => {
 			const {native, capture, chromium, shares, log, refuse, start} = harness();
 			if (how === 'refused') refuse('unavailable');
-			native.arm(CAPTURE, 'start');
+			native.arm(CAPTURE, 'switch');
 			const pending = capture();
 			await vi.advanceTimersByTimeAsync(0);
 			if (how === 'failed') shares[0].control.receive({kind: 'failed', detail: 'no encoder'});
@@ -350,10 +400,9 @@ describe('LiveKitNativeScreenShares', () => {
 	it('updates the announced size when the window is resized', async () => {
 		const {start} = harness();
 		const {control, track} = await start();
-		const placeholder = {width: 128, height: 72};
-		expect(publishedSize(track as never, placeholder)).toEqual({width: 3440, height: 1440});
+		expect(nativeSize(track as never)).toEqual({width: 3440, height: 1440});
 		control.receive({kind: 'stats', stats: {...STATS, width: 1280, height: 800}});
-		expect(publishedSize(track as never, placeholder)).toEqual({width: 1280, height: 800});
+		expect(nativeSize(track as never)).toEqual({width: 1280, height: 800});
 	});
 
 	it('passes a new resolution, frame rate and bitrate on to the engine', async () => {
