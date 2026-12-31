@@ -3,12 +3,14 @@
 use super::gpu::{
     WgcConversionRequest, WgcDevice, WgcGpuPreparation, WgcGpuPrepared, WgcGpuRuntimeFailure,
 };
+use super::second_source::SecondSource;
 use super::{
     TIME_SPAN_TICK_NANOS, TIME_SPAN_TICKS_PER_MICROSECOND, WGC_FRAME_POOL_BUFFERS,
     WGC_MAX_CONSECUTIVE_FRAME_FAILURES, WGC_MAX_DIMENSION, WgcCaptureFormat, WgcDropReason,
     WgcFrameFailure, WgcFrameFailureKind, WgcRuntime, lock, pack_i32_pair, pack_u32_pair,
 };
 use crate::capture::gpu_backlog::KeptFrame;
+use crate::capture::source_switch::MonotonicStamp;
 use crate::capture::win::nv12_gpu::{Nv12Conversion, Nv12ConvertedFrame, Nv12OutputQuarantine};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -45,6 +47,7 @@ pub(super) fn service_frame_arrivals(
     runtime: &Arc<WgcRuntime>,
     frame_pool: &Direct3D11CaptureFramePool,
     kept: &mut KeptFrame<WgcNewestFrame>,
+    stamp: &mut MonotonicStamp,
 ) {
     if runtime.stop_requested.load(Ordering::Acquire) {
         return;
@@ -55,7 +58,7 @@ pub(super) fn service_frame_arrivals(
     let drained_sequence = runtime.frame_drained_sequence.load(Ordering::Acquire);
     let arrival_sequence = runtime.frame_arrival_sequence.load(Ordering::Acquire);
     if arrival_sequence == drained_sequence {
-        process_next_frame(runtime, kept, None);
+        process_next_frame(runtime, kept, None, stamp);
         return;
     }
     assert!(arrival_sequence > drained_sequence);
@@ -75,7 +78,9 @@ pub(super) fn service_frame_arrivals(
             runtime.note_dropped_frame(WgcDropReason::FrameAcquisitionFailure);
             record_frame_failure(runtime, failure.failure, failure.recovery_required);
         }
-        WgcFrameDrainOutcome::Ready(newest) => process_next_frame(runtime, kept, Some(newest)),
+        WgcFrameDrainOutcome::Ready(newest) => {
+            process_next_frame(runtime, kept, Some(newest), stamp)
+        }
     }
 }
 
@@ -83,13 +88,14 @@ fn process_next_frame(
     runtime: &Arc<WgcRuntime>,
     kept: &mut KeptFrame<WgcNewestFrame>,
     newer: Option<WgcNewestFrame>,
+    stamp: &mut MonotonicStamp,
 ) {
     let next = kept.next(newer, || lock(&runtime.gpu).admits_capture());
     if let Some(superseded) = next.superseded {
         release_frame(runtime, &superseded);
     }
     if let Some(frame) = next.process {
-        process_worker_frame(runtime, frame, next.must_deliver, kept);
+        process_worker_frame(runtime, frame, next.must_deliver, kept, stamp);
     }
 }
 
@@ -178,6 +184,7 @@ fn process_worker_frame(
     newest: WgcNewestFrame,
     must_deliver: bool,
     kept: &mut KeptFrame<WgcNewestFrame>,
+    stamp: &mut MonotonicStamp,
 ) {
     let WgcNewestFrame {
         frame,
@@ -198,7 +205,7 @@ fn process_worker_frame(
         Ok(content_size) => match validate_frame_size(content_size) {
             Ok(frame_size) => {
                 let held_since = refused_before.then_some(arrived_at);
-                process_captured_frame(runtime, &frame, frame_size, held_since)
+                process_captured_frame(runtime, &frame, frame_size, held_since, stamp)
             }
             Err(failure) => Err(WgcFrameFailureReport::new(failure)),
         },
@@ -381,6 +388,7 @@ fn process_captured_frame(
     frame: &Direct3D11CaptureFrame,
     frame_size: WgcFrameSize,
     held_since: Option<Instant>,
+    stamp: &mut MonotonicStamp,
 ) -> Result<WgcFrameProcessingOutcome, WgcFrameFailureReport> {
     if request_frame_pool_resize(runtime, frame_size) {
         return Ok(WgcFrameProcessingOutcome::Dropped(
@@ -407,7 +415,62 @@ fn process_captured_frame(
         ))
     })?;
     let source_texture = surface_to_texture(&surface).map_err(WgcFrameFailureReport::new)?;
-    emit_nv12_from_texture(runtime, &source_texture, timestamp_us)
+    emit_nv12_from_texture(
+        runtime,
+        &source_texture,
+        timestamp_us,
+        stamp,
+        report_gpu_rebuild_failure,
+    )
+}
+
+pub(super) enum DuplicatedPictureOutcome {
+    Delivered,
+    /// Nothing was sent, but it may go out later.
+    Refused,
+    Dropped,
+    Failed(String),
+}
+
+pub(super) fn send_duplicated_picture(
+    runtime: &Arc<WgcRuntime>,
+    texture: &ID3D11Texture2D,
+    timestamp_us: i64,
+    stamp: &mut MonotonicStamp,
+) -> DuplicatedPictureOutcome {
+    let timestamp_ns = u64::try_from(timestamp_us)
+        .unwrap_or(0)
+        .saturating_mul(1_000);
+    if !runtime.claim_pacing_slot(timestamp_ns) {
+        return DuplicatedPictureOutcome::Refused;
+    }
+    // A failure here must not use up the attempts that keep Windows Graphics Capture going.
+    let processing =
+        emit_nv12_from_texture(runtime, texture, timestamp_us, stamp, |runtime, detail| {
+            runtime.diagnostic(detail);
+        });
+    match processing {
+        Ok(WgcFrameProcessingOutcome::Delivered) => {
+            runtime.reset_frame_failures();
+            DuplicatedPictureOutcome::Delivered
+        }
+        Ok(WgcFrameProcessingOutcome::Dropped(WgcDropReason::Nv12OutputBackpressure)) => {
+            DuplicatedPictureOutcome::Refused
+        }
+        Ok(WgcFrameProcessingOutcome::Dropped(reason)) => {
+            runtime.note_dropped_frame(reason);
+            if matches!(reason, WgcDropReason::ProcessingFailure) {
+                return DuplicatedPictureOutcome::Failed(
+                    "the duplicated picture could not be converted".to_owned(),
+                );
+            }
+            DuplicatedPictureOutcome::Dropped
+        }
+        Err(failure) => {
+            runtime.note_dropped_frame(WgcDropReason::ProcessingFailure);
+            DuplicatedPictureOutcome::Failed(failure.failure.message())
+        }
+    }
 }
 
 fn claim_pacing_slot(runtime: &WgcRuntime, timestamp_ns: u64, held_since: Option<Instant>) -> bool {
@@ -425,6 +488,8 @@ fn emit_nv12_from_texture(
     runtime: &Arc<WgcRuntime>,
     source_texture: &ID3D11Texture2D,
     timestamp_us: i64,
+    stamp: &mut MonotonicStamp,
+    preparation_failed: fn(&Arc<WgcRuntime>, &str),
 ) -> Result<WgcFrameProcessingOutcome, WgcFrameFailureReport> {
     let request = WgcConversionRequest {
         source_texture,
@@ -456,7 +521,7 @@ fn emit_nv12_from_texture(
     match preparation {
         None => {}
         Some(Ok(prepared)) => note_gpu_prepared(runtime, prepared),
-        Some(Err(error)) => report_gpu_rebuild_failure(
+        Some(Err(error)) => preparation_failed(
             runtime,
             &format!("WGC texture descriptor geometry preparation failed: {error}"),
         ),
@@ -487,7 +552,7 @@ fn emit_nv12_from_texture(
             return Err(WgcFrameFailureReport::new(failure));
         }
     };
-    publish_nv12_frame(runtime, frame, timestamp_us)
+    publish_nv12_frame(runtime, frame, stamp.next(timestamp_us))
 }
 
 fn publish_nv12_frame(
@@ -565,6 +630,7 @@ pub(super) fn service_frame_control(
     runtime: &Arc<WgcRuntime>,
     frame_pool: &Direct3D11CaptureFramePool,
     kept: &mut KeptFrame<WgcNewestFrame>,
+    second: &mut SecondSource,
 ) {
     if !frame_control_work_pending(runtime) {
         return;
@@ -594,6 +660,7 @@ pub(super) fn service_frame_control(
     }
     if runtime.gpu_rebuild_requested.swap(false, Ordering::AcqRel) {
         release_kept_frame(runtime, kept);
+        second.abandon("the capture device is being replaced");
         rebuild_gpu(runtime, frame_pool);
         return;
     }

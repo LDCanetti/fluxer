@@ -453,6 +453,10 @@ impl WgcGpu {
         self.device.winrt_device()
     }
 
+    pub(super) fn d3d_device(&self) -> ID3D11Device {
+        self.device.d3d_device.clone()
+    }
+
     pub(super) fn adapter_luid(&self) -> u64 {
         self.device.adapter_luid()
     }

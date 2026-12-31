@@ -185,8 +185,8 @@ impl WindowsScreenCapture {
             .is_some_and(|worker| !worker.is_finished())
     }
 
-    pub fn frames_arrived(&self) -> u64 {
-        self.runtime.arrived_count()
+    pub fn frames_offered(&self) -> u64 {
+        self.runtime.offered_count()
     }
 
     pub fn diagnostics(&self) -> CaptureDiagnostics {

@@ -2,11 +2,13 @@
 
 mod frame;
 mod gpu;
+mod second_source;
 
 use self::frame::{
     on_frame_arrived, release_kept_frame, service_frame_arrivals, service_frame_control,
 };
 use self::gpu::{WgcDevice, WgcGpu};
+use self::second_source::{SecondSource, frames_offered};
 use super::api::{self, BorderlessConsent};
 use super::nv12_gpu::Nv12OutputQuarantine;
 use super::target::{self, WgcTarget, WindowState};
@@ -18,6 +20,7 @@ use crate::capture::recovery::{
     DeviceRecoveryDecision, DeviceRecoverySnapshot, DeviceRecoveryTracker,
     OUTPUT_REPAIR_ATTEMPTS_MAX, OutputRepairBudget, OutputRepairDecision,
 };
+use crate::capture::source_switch::MonotonicStamp;
 use crate::capture::stall::{FRAME_STALL_POLL, FrameStallDetector, StallProbe, StallTransition};
 use crate::capture::window_match::{
     WINDOW_REACQUIRE_LIMIT, WINDOW_REACQUIRE_POLL, WINDOW_REACQUIRE_WINDOW, WindowIdentity,
@@ -526,6 +529,7 @@ pub(crate) struct WgcRuntime {
     frame_control_armed: AtomicBool,
     frame_arrival_sequence: AtomicU64,
     frame_drained_sequence: AtomicU64,
+    duplicated_counter: AtomicU64,
     frame_worker_thread: OnceLock<std::thread::Thread>,
     frame_counter: AtomicU64,
     dropped_counter: AtomicU64,
@@ -594,6 +598,7 @@ impl WgcRuntime {
             frame_control_armed: AtomicBool::new(false),
             frame_arrival_sequence: AtomicU64::new(0),
             frame_drained_sequence: AtomicU64::new(0),
+            duplicated_counter: AtomicU64::new(0),
             frame_worker_thread: OnceLock::new(),
             frame_counter: AtomicU64::new(0),
             dropped_counter: AtomicU64::new(0),
@@ -682,8 +687,11 @@ impl WgcRuntime {
         };
     }
 
-    pub(super) fn arrived_count(&self) -> u64 {
-        self.frame_arrival_sequence.load(Ordering::Acquire)
+    pub(super) fn offered_count(&self) -> u64 {
+        frames_offered(
+            self.frame_arrival_sequence.load(Ordering::Acquire),
+            self.duplicated_counter.load(Ordering::Acquire),
+        )
     }
 
     pub(super) fn frame_count(&self) -> u64 {
@@ -1440,6 +1448,8 @@ impl StallClock {
         if let Some(transition) = self
             .detector
             .observe(now_us, sequence, || runtime.stall_probe())
+            // A screen share's second source may cover its stall, so it reports that itself.
+            .filter(|_| runtime.target().is_window())
         {
             runtime.report_stall(transition);
         }
@@ -1452,6 +1462,8 @@ fn pump_until_stopped(
     stall: &mut StallClock,
 ) -> PumpExit {
     let mut kept = KeptFrame::new();
+    let mut second = SecondSource::new(runtime);
+    let mut stamp = MonotonicStamp::default();
     loop {
         if runtime.stop_requested.load(Ordering::Acquire) {
             release_kept_frame(runtime, &mut kept);
@@ -1461,11 +1473,14 @@ fn pump_until_stopped(
             release_kept_frame(runtime, &mut kept);
             return PumpExit::ItemClosed;
         }
-        service_frame_control(runtime, frame_pool, &mut kept);
+        service_frame_control(runtime, frame_pool, &mut kept, &mut second);
+        second.update(runtime, stall, &mut kept);
         if !runtime.frame_control_armed.load(Ordering::Acquire) {
-            service_frame_arrivals(runtime, frame_pool, &mut kept);
+            if second.deliver(runtime, &mut stamp) {
+                continue;
+            }
+            service_frame_arrivals(runtime, frame_pool, &mut kept, &mut stamp);
         }
-        stall.observe(runtime);
         if runtime.frame_control_armed.load(Ordering::Acquire) {
             continue;
         }

@@ -210,7 +210,7 @@ impl CaptureBackend for WindowsCapture {
     }
 
     fn frames_offered(&self) -> Option<u64> {
-        Some(self.capture.frames_arrived())
+        Some(self.capture.frames_offered())
     }
 
     fn gpu_scheduling(&self) -> GpuSchedulingReport {
