@@ -24,7 +24,8 @@ use crate::capture::recovery::{
 use crate::capture::source_switch::MonotonicStamp;
 use crate::capture::stall::{FRAME_STALL_POLL, FrameStallDetector, StallProbe, StallTransition};
 use crate::capture::window_match::{
-    WINDOW_REACQUIRE_LIMIT, WINDOW_REACQUIRE_POLL, WINDOW_REACQUIRE_WINDOW, WindowIdentity,
+    LastSeen, Replacement, WINDOW_CHECK_INTERVAL, WINDOW_REACQUIRE_LIMIT, WINDOW_REACQUIRE_POLL,
+    WINDOW_REACQUIRE_WINDOW, WindowIdentity,
 };
 use crate::rt::{
     LazyRealtimePriorityGuard, PriorityAcquireOutcome, PriorityOutcomeProbe, PriorityProfile,
@@ -518,6 +519,7 @@ pub(crate) struct WgcRuntime {
     frame_sink: WindowsFrameSink,
     target: Mutex<WgcTarget>,
     window_identity: Option<WindowIdentity>,
+    window_watch: Mutex<WindowWatch>,
     start_condition: Option<CaptureCondition>,
     item_closed: AtomicBool,
     window_reacquires: AtomicU32,
@@ -558,6 +560,20 @@ pub(crate) struct WgcRuntime {
     pacer: Mutex<FramePacer>,
 }
 
+struct WindowWatch {
+    next_check: Instant,
+    last_seen: Option<LastSeen>,
+}
+
+impl WindowWatch {
+    fn new() -> Self {
+        Self {
+            next_check: Instant::now(),
+            last_seen: None,
+        }
+    }
+}
+
 struct WgcRuntimeInitialization {
     gate: Arc<EventGate>,
     frame_sink: WindowsFrameSink,
@@ -588,6 +604,7 @@ impl WgcRuntime {
             frame_sink: initialization.frame_sink,
             target: Mutex::new(initialization.target),
             window_identity: initialization.window_identity,
+            window_watch: Mutex::new(WindowWatch::new()),
             start_condition: initialization.start_condition,
             item_closed: AtomicBool::new(false),
             window_reacquires: AtomicU32::new(0),
@@ -639,6 +656,53 @@ impl WgcRuntime {
     fn replace_target(&self, target: WgcTarget) {
         assert!(target.is_window());
         *lock(&self.target) = target;
+        // What was known about the closed window says nothing about this one.
+        *lock(&self.window_watch) = WindowWatch::new();
+        // A second report of the same close would end the share.
+        self.item_closed.store(false, Ordering::Release);
+    }
+
+    fn target_exists(&self) -> bool {
+        match (self.target(), self.window_identity.as_ref()) {
+            (WgcTarget::Window(raw), Some(identity)) => target::is_same_window(raw, identity),
+            (target, _) => target::exists(target),
+        }
+    }
+
+    /// Looks at the shared window when that is due. True when it is gone.
+    fn window_found_closed(&self) -> bool {
+        let WgcTarget::Window(raw) = self.target() else {
+            return false;
+        };
+        let now = Instant::now();
+        let mut watch = lock(&self.window_watch);
+        if now < watch.next_check {
+            return false;
+        }
+        watch.next_check = now + WINDOW_CHECK_INTERVAL;
+        // Read before the check, which then proves that it is the title of the shared window.
+        let title = target::window_title(raw);
+        if !self.target_exists() {
+            return true;
+        }
+        watch.last_seen = self.window_identity.as_ref().map(|identity| LastSeen {
+            at: now,
+            title,
+            windows: target::process_windows(identity.process_id),
+        });
+        false
+    }
+
+    /// Never longer than until the next look at a shared window.
+    fn idle_wait(&self, wait: Duration) -> Duration {
+        if !self.target().is_window() {
+            return wait;
+        }
+        wait.min(
+            lock(&self.window_watch)
+                .next_check
+                .saturating_duration_since(Instant::now()),
+        )
     }
 
     fn on_item_closed(&self) {
@@ -961,7 +1025,7 @@ impl WgcRuntime {
 
     fn report_failed_rebuild(&self, failure: &str) {
         self.diagnostic(failure);
-        if target::exists(self.target()) {
+        if self.target_exists() {
             self.request_device_recovery(failure);
         } else {
             // A window that replaces this one still needs the rebuild.
@@ -1538,8 +1602,13 @@ fn pump_until_stopped(
             release_kept_frame(runtime, &mut kept);
             return PumpExit::ItemClosed;
         }
+        // Windows sends Closed only to a thread that reads window messages, which this one does not.
+        if runtime.window_found_closed() {
+            runtime.on_item_closed();
+            continue;
+        }
         if let Some(wait) = runtime.rebuild_wait() {
-            std::thread::park_timeout(wait);
+            std::thread::park_timeout(runtime.idle_wait(wait));
             continue;
         }
         if service_frame_control(runtime, frame_pool, &mut kept, second) {
@@ -1559,7 +1628,7 @@ fn pump_until_stopped(
         if runtime.frame_control_armed.load(Ordering::Acquire) {
             continue;
         }
-        match kept.wait(FRAME_STALL_POLL) {
+        match kept.wait(runtime.idle_wait(FRAME_STALL_POLL)) {
             // A park can last until the next system timer tick, up to 16 ms. A sleep is precise.
             soon if soon <= BACKLOG_RETRY_AFTER => std::thread::sleep(soon),
             wait => std::thread::park_timeout(wait),
@@ -1567,7 +1636,11 @@ fn pump_until_stopped(
     }
 }
 
-fn reacquire_window(runtime: &WgcRuntime, previous: isize) -> WindowReacquire {
+fn reacquire_window(
+    runtime: &WgcRuntime,
+    last_seen: Option<&LastSeen>,
+    previous: isize,
+) -> WindowReacquire {
     let Some(identity) = runtime.window_identity.as_ref() else {
         return WindowReacquire::NotFound;
     };
@@ -1576,8 +1649,10 @@ fn reacquire_window(runtime: &WgcRuntime, previous: isize) -> WindowReacquire {
         if runtime.stop_requested.load(Ordering::Acquire) {
             return WindowReacquire::Stopped;
         }
-        if let Some(raw) = target::find_replacement_window(identity, previous) {
-            return WindowReacquire::Found(raw);
+        match target::find_replacement_window(identity, last_seen, previous) {
+            Replacement::Found(raw) => return WindowReacquire::Found(raw),
+            Replacement::Uncertain => return WindowReacquire::NotFound,
+            Replacement::NotYet => {}
         }
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
             return WindowReacquire::NotFound;
@@ -1611,7 +1686,7 @@ fn capture_with_rebuilt_device(
         .frame_pool_resize_requested
         .store(false, Ordering::Release);
     // Nothing tells of a close between the release and the new session.
-    if !target::exists(runtime.target()) {
+    if !runtime.target_exists() {
         return Err("the captured source closed during the device rebuild".to_owned());
     }
     runtime.diagnostic(&format!(
@@ -1631,14 +1706,16 @@ fn follow_recreated_window(
     };
     let attempt = runtime.window_reacquires.fetch_add(1, Ordering::AcqRel) + 1;
     assert!(attempt <= WINDOW_REACQUIRE_LIMIT);
+    let last_seen = lock(&runtime.window_watch)
+        .last_seen
+        .take()
+        .and_then(|seen| seen.still_valid(Instant::now()));
     release_session(runtime, pipeline).map_err(|error| {
         WgcTerminalOutcome::Failed(format!(
             "WGC capture of the closed window did not release: {error}"
         ))
     })?;
-    // A second report of the same close would end the share.
-    runtime.item_closed.store(false, Ordering::Release);
-    let replacement = match reacquire_window(runtime, previous) {
+    let replacement = match reacquire_window(runtime, last_seen.as_ref(), previous) {
         WindowReacquire::Found(raw) => raw,
         WindowReacquire::NotFound => {
             return Err(WgcTerminalOutcome::Closed("WGC capture item was closed"));
@@ -1887,8 +1964,14 @@ fn register_frame_arrived(
 
 fn register_closed(item: &GraphicsCaptureItem, runtime: &Arc<WgcRuntime>) -> Result<i64, String> {
     let handler_runtime = Arc::clone(runtime);
+    let captured = runtime.target();
     let handler = TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
-        let result = catch_unwind(AssertUnwindSafe(|| handler_runtime.on_item_closed()));
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            // A late report about a window that the share has already left.
+            if handler_runtime.target() == captured {
+                handler_runtime.on_item_closed();
+            }
+        }));
         if result.is_err() {
             handler_runtime.stop_with_outcome(WgcTerminalOutcome::FailedStatic(
                 "WGC Closed callback panicked",
@@ -1911,7 +1994,10 @@ mod tests {
         D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D,
     };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-    use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, GetDesktopWindow, SetWindowTextW, WINDOW_EX_STYLE, WS_POPUP,
+    };
+    use windows::core::w;
 
     const SIZE: u32 = 64;
     const NO_SUCH_WINDOW: WgcTarget = WgcTarget::Window(-2);
@@ -2062,5 +2148,91 @@ mod tests {
         assert!(matches!(captured, Ok(None)));
         assert!(take_rebuild_request(&runtime));
         assert_eq!(attempts(&runtime), 1);
+    }
+
+    fn hidden_window() -> HWND {
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("shared"),
+                WS_POPUP,
+                0,
+                0,
+                SIZE as i32,
+                SIZE as i32,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("a window")
+    }
+
+    fn share_of(window: HWND) -> Arc<WgcRuntime> {
+        let raw = window.0 as isize;
+        let identity = target::window_identity(raw).expect("an identity");
+        runtime(WgcTarget::Window(raw), Some(identity))
+    }
+
+    fn look_now(runtime: &WgcRuntime) -> bool {
+        lock(&runtime.window_watch).next_check = Instant::now();
+        runtime.window_found_closed()
+    }
+
+    #[test]
+    fn a_closed_window_is_found_at_the_next_look() {
+        let window = hidden_window();
+        let runtime = share_of(window);
+        assert!(!look_now(&runtime));
+        unsafe { DestroyWindow(window) }.expect("closed");
+        assert!(!runtime.window_found_closed(), "not due yet");
+        assert!(look_now(&runtime));
+    }
+
+    #[test]
+    fn a_look_keeps_the_latest_title_and_the_open_windows() {
+        let window = hidden_window();
+        let other = hidden_window();
+        let runtime = share_of(window);
+        assert!(!look_now(&runtime));
+        unsafe { SetWindowTextW(window, w!("renamed")) }.expect("renamed");
+        assert!(!look_now(&runtime));
+        let seen = lock(&runtime.window_watch).last_seen.clone();
+        let seen = seen.expect("a look");
+        assert_eq!(seen.title.as_deref(), Some("renamed"));
+        let windows = seen.windows.expect("a list");
+        assert!(windows.contains(&(window.0 as isize)) && windows.contains(&(other.0 as isize)));
+        for window in [window, other] {
+            unsafe { DestroyWindow(window) }.expect("closed");
+        }
+    }
+
+    #[test]
+    fn a_reused_handle_counts_as_closed_after_a_failed_rebuild_too() {
+        let identity = WindowIdentity {
+            process_id: std::process::id(),
+            class_name: "not the class of this window".to_owned(),
+        };
+        let window = hidden_window();
+        let runtime = runtime(WgcTarget::Window(window.0 as isize), Some(identity));
+        assert!(look_now(&runtime));
+        assert!(lock(&runtime.window_watch).last_seen.is_none());
+        runtime.report_failed_rebuild("no session");
+        assert!(runtime.item_closed.load(Ordering::Acquire));
+        unsafe { DestroyWindow(window) }.expect("closed");
+    }
+
+    #[test]
+    fn a_followed_window_starts_without_what_was_known_of_the_old_one() {
+        let window = hidden_window();
+        let runtime = share_of(window);
+        assert!(!look_now(&runtime));
+        runtime.on_item_closed();
+        runtime.replace_target(open_window());
+        assert!(lock(&runtime.window_watch).last_seen.is_none());
+        assert!(!runtime.item_closed.load(Ordering::Acquire));
+        unsafe { DestroyWindow(window) }.expect("closed");
     }
 }

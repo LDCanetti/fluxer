@@ -2,7 +2,9 @@
 
 use crate::capture::source_id::{DesktopSourceId, ScreenIdentity};
 use crate::capture::stall::{ForegroundMode, ForegroundProbe};
-use crate::capture::window_match::{WindowCandidate, WindowIdentity, pick_replacement};
+use crate::capture::window_match::{
+    LastSeen, Replacement, WindowCandidate, WindowIdentity, pick_replacement,
+};
 use std::ffi::c_void;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -17,7 +19,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetForegroundWindow, GetShellWindow, GetWindowPlacement,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, WINDOWPLACEMENT,
+    GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindow, IsWindowVisible,
+    WINDOWPLACEMENT,
 };
 use windows::core::BOOL;
 
@@ -25,7 +28,8 @@ const ADAPTER_LIMIT: u32 = 16;
 const OUTPUT_LIMIT: u32 = 16;
 const MONITOR_LIMIT: usize = 16;
 const CLASS_NAME_CAPACITY: usize = 256;
-const CANDIDATE_LIMIT: usize = 64;
+const TITLE_CAPACITY: usize = 1024;
+const PROCESS_WINDOW_LIMIT: usize = 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum WindowState {
@@ -119,6 +123,26 @@ fn window_class_name(window: HWND) -> Option<String> {
     ))
 }
 
+/// None when it is empty, unreadable or too long to compare whole.
+pub(super) fn window_title(raw: isize) -> Option<String> {
+    let mut buffer = [0u16; TITLE_CAPACITY];
+    // GetWindowText would wait for a window of this process to answer.
+    let length = unsafe { InternalGetWindowText(HWND(raw as *mut c_void), &mut buffer) };
+    let length = usize::try_from(length)
+        .ok()
+        .filter(|length| (1..TITLE_CAPACITY - 1).contains(length))?;
+    String::from_utf16(&buffer[..length]).ok()
+}
+
+/// False when the window is gone or its handle now belongs to another one.
+pub(super) fn is_same_window(raw: isize, identity: &WindowIdentity) -> bool {
+    let window = HWND(raw as *mut c_void);
+    identity.still_owns_handle(
+        window_process_id(window),
+        window_class_name(window).as_deref(),
+    )
+}
+
 fn window_process_id(window: HWND) -> u32 {
     let mut process_id = 0u32;
     unsafe { GetWindowThreadProcessId(window, Some(&mut process_id as *mut u32)) };
@@ -152,48 +176,57 @@ pub(super) fn window_identity(raw: isize) -> Result<WindowIdentity, String> {
     })
 }
 
-pub(super) fn find_replacement_window(identity: &WindowIdentity, previous: isize) -> Option<isize> {
-    struct Search<'a> {
-        identity: &'a WindowIdentity,
-        candidates: Vec<WindowCandidate>,
+/// The top-level windows of a process, hidden ones too. None when the list may be incomplete.
+pub(super) fn process_windows(process_id: u32) -> Option<Vec<isize>> {
+    struct Search {
+        process_id: u32,
+        windows: Vec<isize>,
     }
 
     unsafe extern "system" fn collect(window: HWND, param: LPARAM) -> BOOL {
-        let search = unsafe { &mut *(param.0 as *mut Search<'_>) };
-        if search.candidates.len() == CANDIDATE_LIMIT {
+        let search = unsafe { &mut *(param.0 as *mut Search) };
+        if window_process_id(window) != search.process_id {
+            return BOOL(1);
+        }
+        if search.windows.len() == PROCESS_WINDOW_LIMIT {
             return BOOL(0);
         }
-        if window_process_id(window) != search.identity.process_id {
-            return BOOL(1);
-        }
-        let Some(class_name) = window_class_name(window) else {
-            return BOOL(1);
-        };
-        if class_name != search.identity.class_name {
-            return BOOL(1);
-        }
-        search.candidates.push(WindowCandidate {
-            handle: window.0 as isize,
-            process_id: search.identity.process_id,
-            class_name,
-            visible: unsafe { IsWindowVisible(window) }.as_bool(),
-            cloaked: window_cloaked(window),
-            minimized: unsafe { IsIconic(window) }.as_bool(),
-        });
+        search.windows.push(window.0 as isize);
         BOOL(1)
     }
 
     let mut search = Search {
-        identity,
-        candidates: Vec::with_capacity(CANDIDATE_LIMIT),
+        process_id,
+        windows: Vec::new(),
     };
-    let _ = unsafe {
-        EnumWindows(
-            Some(collect),
-            LPARAM(&mut search as *mut Search<'_> as isize),
-        )
+    unsafe { EnumWindows(Some(collect), LPARAM(&mut search as *mut Search as isize)) }.ok()?;
+    Some(search.windows)
+}
+
+pub(super) fn find_replacement_window(
+    identity: &WindowIdentity,
+    last_seen: Option<&LastSeen>,
+    previous: isize,
+) -> Replacement {
+    let Some(windows) = process_windows(identity.process_id) else {
+        return Replacement::NotYet;
     };
-    pick_replacement(identity, previous, &search.candidates)
+    let candidates: Vec<_> = windows
+        .into_iter()
+        .filter_map(|raw| {
+            let window = HWND(raw as *mut c_void);
+            Some(WindowCandidate {
+                handle: raw,
+                process_id: window_process_id(window),
+                class_name: window_class_name(window)?,
+                title: window_title(raw),
+                visible: unsafe { IsWindowVisible(window) }.as_bool(),
+                cloaked: window_cloaked(window),
+                minimized: window_minimized(raw),
+            })
+        })
+        .collect();
+    pick_replacement(identity, last_seen, previous, &candidates)
 }
 
 pub(super) fn foreground_probe(monitor: HMONITOR) -> ForegroundProbe {
