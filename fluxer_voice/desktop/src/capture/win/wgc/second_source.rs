@@ -105,6 +105,7 @@ impl SecondSource {
                 });
             }
         }
+        // A lost reader that may reopen at once did so above, so the notice waits for that try.
         let open_for_us = self
             .reader
             .as_ref()
@@ -150,10 +151,15 @@ impl SecondSource {
         }
     }
 
-    /// Drops an open reader. It may open again after the usual wait.
+    /// Drops an open reader. The switch decides when it may open again.
     pub(super) fn abandon(&mut self, reason: &str) {
-        if self.reader.take().is_some() {
-            self.switch.failed(self.now_us());
+        if let Some(reader) = self.reader.take() {
+            let now_us = self.now_us();
+            if reader.delivered {
+                self.switch.lost_after_delivering(now_us);
+            } else {
+                self.switch.failed(now_us);
+            }
             log(&format!("stopped reading the display directly: {reason}"));
         }
     }
@@ -404,6 +410,36 @@ mod tests {
         let mut notice = StallNotice::default();
         assert_eq!(notice.update(true, Some(999_999), false), None);
         assert_eq!(notice.update(true, Some(1_000_000), false), ENTERED);
+    }
+
+    #[test]
+    fn a_quick_reopen_is_announced_only_when_it_fails() {
+        for reopens in [true, false] {
+            let mut switch = SourceSwitch::new();
+            let mut notice = StallNotice::default();
+            let stall_at = |now_us| SwitchInput {
+                now_us,
+                monitor_target: true,
+                fullscreen_exclusive: true,
+                stalled: true,
+                primary_arrived: false,
+            };
+            assert_eq!(switch.step(stall_at(0)), SwitchAction::OpenDuplication);
+            switch.opened();
+            assert_eq!(notice.update(true, Some(0), true), None);
+            switch.lost_after_delivering(500_000);
+            assert_eq!(
+                switch.step(stall_at(500_001)),
+                SwitchAction::OpenDuplication
+            );
+            if reopens {
+                switch.opened();
+                assert_eq!(notice.update(true, Some(0), false), None);
+            } else {
+                switch.failed(500_002);
+                assert_eq!(notice.update(true, None, false), ENTERED);
+            }
+        }
     }
 
     #[test]

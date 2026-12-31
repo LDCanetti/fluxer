@@ -36,10 +36,13 @@ enum State {
 pub struct SourceSwitch {
     state: State,
     retry_at_us: u64,
+    quick_reopen_from_us: u64,
 }
 
 impl SourceSwitch {
     pub const RETRY_AFTER_US: u64 = 2_000_000;
+    /// Since the last loss. The usual wait is part of it, so the reopened one must have lasted too.
+    const QUICK_REOPEN_AFTER_US: u64 = 2 * Self::RETRY_AFTER_US;
 
     pub fn new() -> Self {
         Self::default()
@@ -75,6 +78,16 @@ impl SourceSwitch {
     pub fn failed(&mut self, now_us: u64) {
         self.state = State::Closed;
         self.retry_at_us = now_us.saturating_add(Self::RETRY_AFTER_US);
+    }
+
+    /// An open duplication that had delivered was lost, as when a game changes the display mode. It
+    /// may reopen at once, unless the last loss was recent.
+    pub fn lost_after_delivering(&mut self, now_us: u64) {
+        self.failed(now_us);
+        if now_us >= self.quick_reopen_from_us {
+            self.retry_at_us = now_us;
+        }
+        self.quick_reopen_from_us = now_us.saturating_add(Self::QUICK_REOPEN_AFTER_US);
     }
 
     pub fn duplicating(&self) -> bool {
@@ -244,6 +257,93 @@ mod tests {
             switch.step(stall_at(9_000_000)),
             SwitchAction::OpenDuplication
         );
+    }
+
+    #[test]
+    fn a_duplication_that_delivered_reopens_at_once() {
+        let mut switch = open();
+        switch.lost_after_delivering(500_000);
+        assert!(!switch.duplicating());
+        assert_eq!(
+            switch.step(stall_at(500_000)),
+            SwitchAction::OpenDuplication
+        );
+    }
+
+    #[test]
+    fn a_quick_reopen_that_fails_is_followed_by_the_wait() {
+        let mut switch = open();
+        switch.lost_after_delivering(500_000);
+        switch.step(stall_at(500_000));
+        switch.failed(500_001);
+        assert_eq!(switch.step(stall_at(2_500_000)), SwitchAction::None);
+        assert_eq!(
+            switch.step(stall_at(2_500_001)),
+            SwitchAction::OpenDuplication
+        );
+    }
+
+    #[test]
+    fn a_quick_reopen_after_failed_opens_is_still_allowed() {
+        let mut switch = requested();
+        switch.failed(0);
+        switch.step(stall_at(2_000_000));
+        switch.opened();
+        switch.lost_after_delivering(2_100_000);
+        assert_eq!(
+            switch.step(stall_at(2_100_000)),
+            SwitchAction::OpenDuplication
+        );
+    }
+
+    #[test]
+    fn a_duplication_that_lasted_may_reopen_at_once_again() {
+        let mut switch = open();
+        switch.lost_after_delivering(500_000);
+        switch.step(stall_at(500_000));
+        switch.opened();
+        switch.lost_after_delivering(9_000_000);
+        assert_eq!(
+            switch.step(stall_at(9_000_000)),
+            SwitchAction::OpenDuplication
+        );
+    }
+
+    /// Opens in the first minute when each one is lost, or fails, after `lasts_us`.
+    fn opens_in_a_minute(lasts_us: u64, delivers: impl Fn(usize) -> bool) -> Vec<u64> {
+        let mut switch = SourceSwitch::new();
+        let mut opens = Vec::new();
+        let mut lost_at = u64::MAX;
+        for now_us in (0..60_000_000).step_by(10_000) {
+            if now_us >= lost_at {
+                lost_at = u64::MAX;
+                if delivers(opens.len()) {
+                    switch.lost_after_delivering(now_us);
+                } else {
+                    switch.failed(now_us);
+                }
+            }
+            if switch.step(stall_at(now_us)) == SwitchAction::OpenDuplication {
+                switch.opened();
+                opens.push(now_us);
+                lost_at = now_us + lasts_us;
+            }
+        }
+        opens
+    }
+
+    #[test]
+    fn no_loop_reopens_faster_than_the_wait() {
+        for lasts_us in [10_000, 500_000, 1_900_000, 2_500_000] {
+            for every in 1..=3 {
+                let opens = opens_in_a_minute(lasts_us, |open| open % every == 0);
+                assert!(opens.len() > 10);
+                assert!(opens.windows(3).all(|o| o[2] - o[0] >= 2_000_000));
+            }
+        }
+        // One quick reopen, then only the wait.
+        let opens = opens_in_a_minute(10_000, |_| true);
+        assert_eq!(opens[..4], [0, 10_000, 2_020_000, 4_030_000]);
     }
 
     #[test]
