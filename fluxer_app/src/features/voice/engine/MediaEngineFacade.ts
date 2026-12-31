@@ -64,6 +64,7 @@ import {
 	rejoinFluxerVoiceRoomForStall,
 } from '@app/features/voice/engine/fluxer_voice/FluxerVoiceRoomRegistry';
 import {takesOverStream} from '@app/features/voice/engine/fluxer_voice/FluxerVoiceStreamOwners';
+import {watchShareViewers} from '@app/features/voice/engine/livekit/ShareViewers';
 import {
 	createMediaEngineFacadeSnapshot,
 	isMediaEngineAbandonEchoForRetry,
@@ -768,6 +769,9 @@ class MediaEngineFacade extends Store {
 		this.voiceEngineV2ProjectionStore.subscribe(forwardChange);
 		voiceEngineV2AppConnectionHostAdapter.subscribe(forwardChange);
 		voiceEngineV2AppVoiceStateAdapter.subscribe(forwardChange);
+		watchShareViewers(() =>
+			voiceEngineV2AppConnectionHostAdapter.connected ? voiceEngineV2AppConnectionHostAdapter.connectionId : null,
+		);
 		this.statsHostAdapter.subscribe(forwardChange);
 		voiceEngineV2AppMediaExecutionAdapter.subscribe(forwardChange);
 		voiceEngineV2AppScreenShareExecutionAdapter.subscribe(forwardChange);
@@ -3055,7 +3059,6 @@ class MediaEngineFacade extends Store {
 		if (!isLocalConnection && voiceEngineV2AppConnectionHostAdapter.connected && voiceState.channel_id) {
 			if (!areOrderedStringArraysEqual(previousViewerStreamKeys, incomingViewerStreamKeys)) {
 				this.playSpectatorSounds(previousViewerStreamKeys, incomingViewerStreamKeys);
-				ScreenShareCodecNegotiation.checkViewers();
 			}
 		}
 		if (!isLocalConnection && voiceState.connection_id) {

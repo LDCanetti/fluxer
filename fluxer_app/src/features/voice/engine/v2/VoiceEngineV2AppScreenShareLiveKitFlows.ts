@@ -852,12 +852,15 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 			if (!cancelled) throw error;
 		} finally {
 			await this.adapter.applyPendingScreenShareRequestsInternal(room, participant);
-			// Someone who can't play AV1 may have come while the new source was starting.
-			if (getLocalScreenShareVideoPublications(participant)[0]?.options?.videoCodec === 'av1') {
-				await this.adapter.reconcileScreenShareCodecInternal(room);
-			}
+			await this.reconcileAv1AfterSwitch(room, participant);
 		}
 		return didReplace;
+	}
+
+	/** Someone who can't play AV1 may have come while the new source was starting. */
+	private async reconcileAv1AfterSwitch(room: Room, participant: LocalParticipant): Promise<void> {
+		if (getLocalScreenShareVideoPublications(participant)[0]?.options?.videoCodec !== 'av1') return;
+		await this.adapter.reconcileScreenShareCodecInternal(room);
 	}
 
 	async replaceActiveDeviceShare(
@@ -893,6 +896,7 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 			this.handleReplaceShareFailure(participant, {kind: 'device', options}, error);
 		}
 		await this.adapter.applyPendingScreenShareRequestsInternal(room, participant);
+		await this.reconcileAv1AfterSwitch(room, participant);
 		return didReplace;
 	}
 
@@ -1800,6 +1804,9 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 			}
 			this.restoreReconnectTracking(snapshot);
 			const requestedPublishOptions = await this.adapter.getEffectivePublishOptionsInternal(true, publishOptions);
+			// Nobody watches the old connection any more, and the new one has no sender yet.
+			const native = nativeFramesOf(snapshot.videoTrack);
+			native?.setCodec(nativeCodecFor(requestedPublishOptions?.videoCodec, native.codec === 'av1'));
 			await participant.publishTrack(snapshot.videoTrack, {
 				...requestedPublishOptions,
 				source: Track.Source.ScreenShare,

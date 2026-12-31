@@ -637,7 +637,7 @@ class ScreenShareCodecNegotiation {
 		return await this.updateSelection(room, 'manual', this.bindingRevision);
 	}
 
-	/** Call when someone starts or stops watching. An H.264 share has nothing safer to change to. */
+	/** Call when someone may have started or stopped watching. An H.264 share has nothing safer to change to. */
 	checkViewers(): void {
 		const publication = this.getLocalScreenSharePublication() as {options?: {videoCodec?: VideoCodec}} | null;
 		const published = publication?.options?.videoCodec;
@@ -742,6 +742,10 @@ class ScreenShareCodecNegotiation {
 		if (!selection) return null;
 		if (selection.codec === previousCodec) {
 			this.selectedCodec = selection.codec;
+			// The change to this codec was refused, for example because the share was busy.
+			if (unplayable && selection.codec !== publishedCodec) {
+				this.onSelectionChanged?.(room, selection.codec, selection.reason);
+			}
 			return selection;
 		}
 		if (
