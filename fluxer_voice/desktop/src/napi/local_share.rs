@@ -8,8 +8,8 @@ use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 
 use crate::host::local_share::{
-    LocalShare, LocalShareFrame, LocalShareNotice, LocalShareRequest, LocalShareSink,
-    LocalShareSnapshot, LocalShareTarget,
+    LocalShare, LocalShareCodec, LocalShareFrame, LocalShareNotice, LocalShareRequest,
+    LocalShareSink, LocalShareSnapshot, LocalShareTarget,
 };
 use crate::host::protocol::ScreenCursor;
 use crate::host::screen::{HardwareFirst, PlatformCapture};
@@ -25,6 +25,8 @@ pub struct LocalScreenSharePoint {
 
 #[napi(object)]
 pub struct LocalScreenShareRequest {
+    /// "h264" or "av1". H.264 when missing.
+    pub codec: Option<String>,
     /// A physical point on the screen to capture. It decides which screen, whatever `source_id` says.
     pub screen_point: Option<LocalScreenSharePoint>,
     pub source_id: String,
@@ -37,6 +39,8 @@ pub struct LocalScreenShareRequest {
 
 #[napi(object)]
 pub struct LocalScreenShareTarget {
+    /// "h264" or "av1". H.264 when missing, also when the share was AV1 until now.
+    pub codec: Option<String>,
     pub fps: u32,
     pub bitrate_bps: u32,
     pub max_width: u32,
@@ -45,6 +49,7 @@ pub struct LocalScreenShareTarget {
 
 #[napi(object, object_from_js = false)]
 pub struct LocalScreenShareFrame {
+    pub codec: String,
     pub data: Uint8Array,
     pub key: bool,
     pub timestamp_us: f64,
@@ -142,6 +147,7 @@ impl LocalShareSink for JsSink {
 
 fn frame_to_js(frame: LocalShareFrame) -> LocalScreenShareFrame {
     LocalScreenShareFrame {
+        codec: frame.codec.name().to_owned(),
         data: Uint8Array::from(frame.data),
         key: frame.keyframe,
         timestamp_us: frame.timestamp_us as f64,
@@ -188,6 +194,14 @@ fn screen_source_at(_: i32, _: i32) -> Option<String> {
     None
 }
 
+fn codec_from_js(name: Option<&str>) -> Result<LocalShareCodec> {
+    name.map_or(Ok(LocalShareCodec::default()), |name| {
+        LocalShareCodec::from_name(name).ok_or_else(|| {
+            napi::Error::from_reason(format!("{name:?} is not a codec a local share can use"))
+        })
+    })
+}
+
 fn share_error(error: &std::io::Error) -> napi::Error {
     napi::Error::from_reason(error.to_string())
 }
@@ -206,6 +220,7 @@ impl LocalScreenShare {
         on_notice: Function<'_, LocalScreenShareNotice, Unknown<'static>>,
         on_snapshot: Function<'_, LocalScreenShareSnapshot, Unknown<'static>>,
     ) -> Result<Self> {
+        let codec = codec_from_js(request.codec.as_deref())?;
         let source_id = match request.screen_point {
             Some(LocalScreenSharePoint { x, y }) => {
                 screen_source_at(x, y).ok_or_else(|| napi::Error::from_reason("no screen there"))?
@@ -233,6 +248,7 @@ impl LocalScreenShare {
             LocalShareRequest {
                 source_id,
                 target: LocalShareTarget {
+                    codec,
                     frame_rate: request.fps,
                     bitrate_bps: request.bitrate_bps,
                     max_width: request.max_width,
@@ -271,6 +287,7 @@ impl LocalScreenShare {
     pub fn retarget(&mut self, target: LocalScreenShareTarget) -> Result<()> {
         self.share
             .retarget(LocalShareTarget {
+                codec: codec_from_js(target.codec.as_deref())?,
                 frame_rate: target.fps,
                 bitrate_bps: target.bitrate_bps,
                 max_width: target.max_width,

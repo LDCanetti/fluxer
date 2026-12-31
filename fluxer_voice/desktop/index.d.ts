@@ -170,6 +170,8 @@ export declare const discardRemotePreviewHandle: ((endpoint: string, ntHandle: n
 export declare const loadError: Error | null;
 
 export interface LocalShareTarget {
+	/** H.264 when missing, also when the share was AV1 until now. */
+	codec?: 'h264' | 'av1';
 	fps: number;
 	bitrateBps: number;
 	maxWidth: number;
@@ -184,6 +186,7 @@ export interface LocalShareRequest extends LocalShareTarget {
 }
 
 export interface LocalShareFrame {
+	codec: 'h264' | 'av1';
 	data: Uint8Array;
 	key: boolean;
 	timestampUs: number;

@@ -4,6 +4,7 @@ pub mod audio;
 pub mod capture;
 pub mod convert;
 pub mod local_share;
+pub mod local_share_av1;
 pub mod mic;
 pub mod pressure;
 pub mod protocol;

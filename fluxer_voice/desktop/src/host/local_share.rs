@@ -8,6 +8,7 @@ use std::time::Duration;
 use fluxer_voice_client_core::{DegradationPreference, VideoRtpCodec};
 
 use super::capture::FrameWaker;
+use super::local_share_av1::Av1Units;
 use super::protocol::ScreenCursor;
 use super::pump::EncodedVideo;
 use super::screen::{
@@ -23,8 +24,46 @@ const MICROS_PER_SECOND: u64 = 1_000_000;
 const TARGET_BPS_MIN: u32 = 300_000;
 const STOP_TIMEOUT: Duration = Duration::from_millis(500);
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LocalShareCodec {
+    #[default]
+    H264,
+    Av1,
+}
+
+impl LocalShareCodec {
+    const ALL: [Self; 2] = [Self::H264, Self::Av1];
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Av1 => "av1",
+        }
+    }
+
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|codec| codec.name() == name)
+    }
+
+    const fn rtp(self) -> VideoRtpCodec {
+        match self {
+            Self::H264 => VideoRtpCodec::H264,
+            Self::Av1 => VideoRtpCodec::Av1,
+        }
+    }
+
+    fn from_rtp_id(id: u32) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|codec| u32::from(codec.rtp() as u8) == id)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalShareTarget {
+    pub codec: LocalShareCodec,
     pub frame_rate: u32,
     pub bitrate_bps: u32,
     pub max_width: u32,
@@ -54,7 +93,8 @@ impl LocalShareRequest {
             source_id: self.source_id.clone(),
             frame_rate: self.target.frame_rate,
             bitrate_bps: self.target.bitrate_bps,
-            codecs: vec![VideoRtpCodec::H264],
+            // Only one, because the engine silently opens the next when the first fails.
+            codecs: vec![self.target.codec.rtp()],
             max_size: Some((self.target.max_width, self.target.max_height)),
             scale_down_by: 1.0,
             max_pixels: None,
@@ -71,6 +111,7 @@ impl LocalShareRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalShareFrame {
+    pub codec: LocalShareCodec,
     pub data: Vec<u8>,
     pub keyframe: bool,
     pub timestamp_us: u64,
@@ -126,6 +167,7 @@ struct DeliveryState {
     last_rtp: Option<u32>,
     ticks: u64,
     size: (u32, u32),
+    av1: Av1Units,
 }
 
 struct Delivery {
@@ -143,6 +185,7 @@ impl Delivery {
         let mut state = self.state();
         state.session += 1;
         state.awaiting_key = true;
+        state.av1 = Av1Units::default();
         state.session
     }
 
@@ -225,6 +268,17 @@ impl Delivery {
         if state.awaiting_key && !video.meta.keyframe {
             return;
         }
+        // After a codec change, units of the old codec can still be waiting here.
+        let codec = LocalShareCodec::from_rtp_id(video.meta.codec);
+        let data = match codec {
+            Some(LocalShareCodec::Av1) => state.av1.clean(&video.data, video.meta.keyframe),
+            _ => Some(video.data),
+        };
+        let (Some(codec), Some(data)) = (codec, data) else {
+            state.awaiting_key = true;
+            shared.request_keyframe();
+            return;
+        };
         if video.meta.keyframe
             && let Some(stats) = shared.stats()
         {
@@ -233,7 +287,8 @@ impl Delivery {
         self.start(state);
         let (width, height) = state.size;
         let taken = self.sink.frame(LocalShareFrame {
-            data: video.data,
+            codec,
+            data,
             keyframe: video.meta.keyframe,
             timestamp_us: state.ticks * MICROS_PER_SECOND / RTP_TICKS_PER_SECOND,
             width,
@@ -401,7 +456,7 @@ mod tests {
 
     use super::*;
     use crate::capture::events::CaptureCondition;
-    use crate::host::protocol::ScreenCursor;
+    use crate::host::protocol::{EncodedVideoMeta, ScreenCursor, VideoTrack};
     use crate::host::screen::{
         CaptureBackend, CaptureWatch, EncoderFactory, ScreenFrame, ScreenRequest, StartFailure,
     };
@@ -538,7 +593,33 @@ mod tests {
         fn stop(self) {}
     }
 
-    struct FakeEncoder(EncodeSettings);
+    const AV1_DELIMITER: &[u8] = &[0x12, 0x00];
+    const AV1_KEY: &[u8] = &[0x0A, 0x01, 0x07, 0x32, 0x01, 0x01];
+    const AV1_DELTA: &[u8] = &[0x32, 0x01, 0x00];
+    const AV1_BROKEN: &[u8] = &[0x32, 0x05];
+
+    #[derive(Default)]
+    struct EncoderLog {
+        opened: Mutex<Vec<VideoRtpCodec>>,
+        break_next_delta: AtomicBool,
+    }
+
+    struct FakeEncoder(EncodeSettings, Arc<EncoderLog>);
+
+    impl FakeEncoder {
+        fn data(&self, keyframe: bool) -> Vec<u8> {
+            if self.0.codec != VideoRtpCodec::Av1 {
+                return vec![u8::from(keyframe)];
+            }
+            if keyframe {
+                return [AV1_DELIMITER, AV1_KEY].concat();
+            }
+            if self.1.break_next_delta.swap(false, Ordering::AcqRel) {
+                return AV1_BROKEN.to_vec();
+            }
+            [AV1_DELIMITER, AV1_DELTA].concat()
+        }
+    }
 
     impl ScreenEncoder for FakeEncoder {
         fn name(&self) -> &'static str {
@@ -561,7 +642,7 @@ mod tests {
             out: &mut Vec<EncodedUnit>,
         ) -> Result<(), EncodeError> {
             out.push(EncodedUnit {
-                data: vec![u8::from(keyframe)],
+                data: self.data(keyframe),
                 keyframe,
                 pts_us,
                 temporal: None,
@@ -577,6 +658,7 @@ mod tests {
 
     struct FakeFactory {
         hardware: bool,
+        log: Arc<EncoderLog>,
     }
 
     impl EncoderFactory for FakeFactory {
@@ -587,7 +669,8 @@ mod tests {
             }
             let settings =
                 settings_for(request, EncodePath::Hardware).expect("the fake size is encodable");
-            Ok(Box::new(FakeEncoder(settings)))
+            self.log.opened.lock().unwrap().push(request.codec);
+            Ok(Box::new(FakeEncoder(settings, Arc::clone(&self.log))))
         }
     }
 
@@ -626,6 +709,10 @@ mod tests {
             self.frames.lock().unwrap()[index].clone()
         }
 
+        fn last_codec(&self) -> Option<LocalShareCodec> {
+            self.frames.lock().unwrap().last().map(|frame| frame.codec)
+        }
+
         fn key_after(&self, index: usize) -> Option<usize> {
             let frames = self.frames.lock().unwrap();
             (index..frames.len()).find(|&at| frames[at].keyframe)
@@ -644,23 +731,44 @@ mod tests {
         }
     }
 
-    fn share_with(source_id: &str, hardware: bool) -> (LocalShare, Arc<Seen>) {
+    fn target(codec: LocalShareCodec) -> LocalShareTarget {
+        LocalShareTarget {
+            codec,
+            frame_rate: 60,
+            bitrate_bps: 8_000_000,
+            max_width: 1280,
+            max_height: 720,
+        }
+    }
+
+    fn spawn_share(
+        source_id: &str,
+        codec: LocalShareCodec,
+        hardware: bool,
+    ) -> (LocalShare, Arc<Seen>, Arc<EncoderLog>) {
+        let log = Arc::new(EncoderLog::default());
+        let factory_log = Arc::clone(&log);
         let seen = Arc::new(Seen::default());
         let share = LocalShare::spawn::<FakeCapture>(
             LocalShareRequest {
                 source_id: source_id.to_owned(),
-                target: LocalShareTarget {
-                    frame_rate: 60,
-                    bitrate_bps: 8_000_000,
-                    max_width: 1280,
-                    max_height: 720,
-                },
+                target: target(codec),
                 cursor: ScreenCursor::Auto,
             },
-            Box::new(move || Box::new(FakeFactory { hardware })),
+            Box::new(move || {
+                Box::new(FakeFactory {
+                    hardware,
+                    log: Arc::clone(&factory_log),
+                })
+            }),
             seen.clone(),
         )
         .expect("the share thread starts");
+        (share, seen, log)
+    }
+
+    fn share_with(source_id: &str, hardware: bool) -> (LocalShare, Arc<Seen>) {
+        let (share, seen, _) = spawn_share(source_id, LocalShareCodec::H264, hardware);
         (share, seen)
     }
 
@@ -713,6 +821,7 @@ mod tests {
         wait_until("a frame", || seen.count() >= 1);
         share
             .retarget(LocalShareTarget {
+                codec: LocalShareCodec::H264,
                 frame_rate: 60,
                 bitrate_bps: 4_000_000,
                 max_width: 640,
@@ -741,6 +850,7 @@ mod tests {
         wait_until("a frame", || seen.count() >= 1);
         share
             .retarget(LocalShareTarget {
+                codec: LocalShareCodec::H264,
                 frame_rate: 60,
                 bitrate_bps: 13_000_000,
                 max_width: 1920,
@@ -752,6 +862,126 @@ mod tests {
         });
         assert_eq!(starts("larger"), 2);
         assert_eq!(seen.notices(), vec![LocalShareNotice::Started]);
+    }
+
+    #[test]
+    fn a_codec_has_one_name() {
+        for codec in LocalShareCodec::ALL {
+            assert_eq!(LocalShareCodec::from_name(codec.name()), Some(codec));
+        }
+        assert_eq!(LocalShareCodec::default().name(), "h264");
+        for name in ["AV1", "vp9", ""] {
+            assert_eq!(LocalShareCodec::from_name(name), None);
+        }
+    }
+
+    #[test]
+    fn an_av1_share_asks_for_av1_only_and_delivers_clean_units() {
+        let request = LocalShareRequest {
+            source_id: String::new(),
+            target: target(LocalShareCodec::Av1),
+            cursor: ScreenCursor::Auto,
+        };
+        assert_eq!(request.screen_request().codecs, [VideoRtpCodec::Av1]);
+        let (_share, seen, log) = spawn_share("av1", LocalShareCodec::Av1, true);
+        wait_until("two frames", || seen.count() >= 2);
+        assert_eq!(*log.opened.lock().unwrap(), [VideoRtpCodec::Av1]);
+        let (key, delta) = (seen.frame_at(0), seen.frame_at(1));
+        assert_eq!((key.codec, delta.codec), (LocalShareCodec::Av1, key.codec));
+        assert_eq!((key.keyframe, key.data.as_slice()), (true, AV1_KEY));
+        assert_eq!((delta.keyframe, delta.data.as_slice()), (false, AV1_DELTA));
+    }
+
+    #[test]
+    fn a_codec_change_keeps_the_session_and_starts_with_a_key_frame() {
+        let (mut share, seen, log) = spawn_share("codec-change", LocalShareCodec::Av1, true);
+        wait_until("two frames", || seen.count() >= 2);
+        share.retarget(target(LocalShareCodec::H264)).unwrap();
+        wait_until("an H.264 frame", || {
+            seen.last_codec() == Some(LocalShareCodec::H264)
+        });
+        let after = seen.count();
+        wait_until("more frames", || seen.count() >= after + 2);
+        let frames = seen.frames.lock().unwrap();
+        let change = frames
+            .iter()
+            .position(|frame| frame.codec == LocalShareCodec::H264)
+            .unwrap();
+        assert!(change >= 2);
+        assert!(frames[change].keyframe);
+        assert_eq!(frames[change].data, [1]);
+        assert!(
+            frames[change..]
+                .iter()
+                .all(|frame| frame.codec == LocalShareCodec::H264)
+        );
+        drop(frames);
+        assert_eq!(
+            *log.opened.lock().unwrap(),
+            [VideoRtpCodec::Av1, VideoRtpCodec::H264]
+        );
+        assert_eq!(starts("codec-change"), 1);
+        assert_eq!(seen.notices(), vec![LocalShareNotice::Started]);
+    }
+
+    #[test]
+    fn a_broken_av1_unit_is_followed_by_a_key_frame() {
+        let (_share, seen, log) = spawn_share("av1-broken", LocalShareCodec::Av1, true);
+        wait_until("three frames", || seen.count() >= 3);
+        log.break_next_delta.store(true, Ordering::Release);
+        // The fake encoder makes a second key frame only when one is requested.
+        wait_until("a key frame", || seen.key_after(1).is_some());
+        let frames = seen.frames.lock().unwrap();
+        assert!(frames.iter().all(|frame| frame.data != AV1_BROKEN));
+    }
+
+    #[test]
+    fn a_waiting_frame_keeps_the_codec_it_was_made_with() {
+        let seen = Arc::new(Seen::default());
+        let delivery = Delivery {
+            sink: seen.clone(),
+            state: Mutex::new(DeliveryState::default()),
+        };
+        let shared = ScreenShared::new(None);
+        for (index, (codec, keyframe, data)) in [
+            (VideoRtpCodec::Av1, true, AV1_KEY),
+            (VideoRtpCodec::Av1, false, AV1_BROKEN),
+            (VideoRtpCodec::Av1, false, AV1_DELTA),
+            (VideoRtpCodec::H264, true, &[1]),
+            (VideoRtpCodec::H264, false, &[0]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(shared.video.push(EncodedVideo {
+                meta: EncodedVideoMeta {
+                    track: VideoTrack::Screen,
+                    layer: 0,
+                    codec: u32::from(codec as u8),
+                    keyframe,
+                    rtp_timestamp: index as u32 * 1_500,
+                    generation: GENERATION,
+                    temporal_id: None,
+                    temporal_layers: None,
+                },
+                data: data.to_vec(),
+            }));
+        }
+        let session = delivery.next_session();
+        delivery.deliver(session, &shared);
+        let frames = seen.frames.lock().unwrap();
+        let delivered: Vec<_> = frames
+            .iter()
+            .map(|frame| (frame.codec, frame.keyframe, frame.data.as_slice()))
+            .collect();
+        assert_eq!(
+            delivered,
+            [
+                (LocalShareCodec::Av1, true, AV1_KEY),
+                (LocalShareCodec::H264, true, &[1][..]),
+                (LocalShareCodec::H264, false, &[0][..]),
+            ]
+        );
     }
 
     #[test]
