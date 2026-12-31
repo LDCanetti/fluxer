@@ -4,6 +4,7 @@ pub mod events;
 pub mod gpu_backlog;
 pub mod recovery;
 pub mod source_id;
+pub mod source_switch;
 pub mod stall;
 pub mod tone_map;
 pub mod window_match;
