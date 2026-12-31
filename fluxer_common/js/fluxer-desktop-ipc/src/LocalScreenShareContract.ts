@@ -7,7 +7,11 @@ export const LOCAL_SCREEN_SHARE_CHANNELS = Object.freeze({
 
 export const LOCAL_SCREEN_SHARE_WINDOW_PORT_MESSAGE_TYPE = 'fluxer-local-screen-share:port';
 
+export type LocalScreenShareCodec = 'h264' | 'av1';
+
 export interface LocalScreenShareTarget {
+	/** The engine uses H.264 when this is missing, also on a retarget of a share that was AV1. */
+	readonly codec?: LocalScreenShareCodec;
 	readonly fps: number;
 	readonly bitrateBps: number;
 	readonly maxWidth: number;
@@ -84,7 +88,9 @@ export function readLocalScreenShareTarget(value: unknown): LocalScreenShareTarg
 	const maxWidth = readWhole(record.maxWidth, 2, 16_384);
 	const maxHeight = readWhole(record.maxHeight, 2, 16_384);
 	if (fps === null || bitrateBps === null || maxWidth === null || maxHeight === null) return null;
-	return {fps, bitrateBps, maxWidth, maxHeight};
+	const {codec} = record;
+	if (codec !== undefined && codec !== 'h264' && codec !== 'av1') return null;
+	return {fps, bitrateBps, maxWidth, maxHeight, ...(codec === undefined ? {} : {codec})};
 }
 
 export function readLocalScreenShareRequest(value: unknown): LocalScreenShareRequest | null {

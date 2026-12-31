@@ -4,6 +4,7 @@ import {errorMessage} from '@electron/common/ErrorMessage';
 import {FluxerVoiceHostExitCode} from '@fluxer/desktop_ipc/src/FluxerVoiceContract';
 import {
 	LOCAL_SCREEN_SHARE_SNAPSHOT_EDGE_MAX,
+	type LocalScreenShareCodec,
 	type LocalScreenShareRequest,
 	type LocalScreenShareSnapshot,
 	type LocalScreenShareStats,
@@ -34,6 +35,8 @@ export interface LocalScreenShareEngineEvents {
 		readonly timestampUs: number;
 		readonly width: number;
 		readonly height: number;
+		/** An older installed engine sends none. */
+		readonly codec?: LocalScreenShareCodec;
 	}) => void;
 	readonly onSnapshot: (snapshot: LocalScreenShareSnapshot) => void;
 	readonly onNotice: (notice: {readonly kind: 'started' | 'failed' | 'ended'; readonly detail?: string | null}) => void;
@@ -128,8 +131,8 @@ export function serveLocalScreenShare(
 
 	try {
 		engine = deps.startEngine(request, {
-			onFrame: ({data, key}) => {
-				if (!ended) video.postMessage({kind: 'frame', data, key});
+			onFrame: ({data, key, codec = 'h264'}) => {
+				if (!ended) video.postMessage({kind: 'frame', data, key, codec});
 			},
 			onSnapshot: (snapshot) => {
 				if (!ended) send({kind: 'snapshot', snapshot});

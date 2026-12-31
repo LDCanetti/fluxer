@@ -8,7 +8,11 @@ import {
 	type LocalScreenSharePort,
 	serveLocalScreenShare,
 } from '@electron/voice-host/LocalScreenShareHost';
-import {readLocalScreenShareRequest} from '@fluxer/desktop_ipc/src/LocalScreenShareContract';
+import {
+	type LocalScreenShareRequest,
+	readLocalScreenShareRequest,
+	readLocalScreenShareTarget,
+} from '@fluxer/desktop_ipc/src/LocalScreenShareContract';
 import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 
 const REQUEST = {
@@ -52,7 +56,7 @@ class FakePort implements LocalScreenSharePort {
 
 const STATS = {encoder: 'h264_nvenc', hardware: true, fps: 60, offeredFps: 66, encodeMs: 2, width: 2560, height: 1440};
 
-function hostHarness(load?: () => never) {
+function hostHarness(load?: () => never, request: LocalScreenShareRequest = REQUEST) {
 	const control = new FakePort();
 	const video = new FakePort();
 	let events: LocalScreenShareEngineEvents | undefined;
@@ -66,8 +70,10 @@ function hostHarness(load?: () => never) {
 		stop: vi.fn(),
 	} satisfies LocalScreenShareEngine;
 	const exit = vi.fn();
-	serveLocalScreenShare(control, video, REQUEST, {
-		startEngine: (_request, given) => {
+	const started: Array<LocalScreenShareRequest> = [];
+	serveLocalScreenShare(control, video, request, {
+		startEngine: (asked, given) => {
+			started.push(asked);
 			load?.();
 			events = given;
 			return engine;
@@ -75,7 +81,7 @@ function hostHarness(load?: () => never) {
 		exit,
 		log: () => {},
 	});
-	return {control, video, engine, exit, events: () => events as LocalScreenShareEngineEvents};
+	return {control, video, engine, exit, started, events: () => events as LocalScreenShareEngineEvents};
 }
 
 describe('LocalScreenShareHost', () => {
@@ -90,8 +96,30 @@ describe('LocalScreenShareHost', () => {
 		const {control, video, events} = hostHarness();
 		const data = Uint8Array.from([1, 2, 3]);
 		events().onFrame({data, key: true, timestampUs: 5, width: 2560, height: 1440});
-		expect(video.sent).toEqual([{kind: 'frame', data, key: true}]);
+		expect(video.sent).toEqual([{kind: 'frame', data, key: true, codec: 'h264'}]);
 		expect(control.sent).toEqual([]);
+	});
+
+	it('says which codec each frame is, as the engine does', () => {
+		const {video, events} = hostHarness();
+		const frame = {data: Uint8Array.from([1]), timestampUs: 5, width: 2560, height: 1440};
+		events().onFrame({...frame, key: true, codec: 'av1'});
+		events().onFrame({...frame, key: false, codec: 'h264'});
+		expect(video.sent.map((message) => message.codec)).toEqual(['av1', 'h264']);
+	});
+
+	it('starts the engine with the codec asked for', () => {
+		const {started} = hostHarness(undefined, {...REQUEST, codec: 'av1'});
+		expect(started).toEqual([{...REQUEST, codec: 'av1'}]);
+	});
+
+	it('passes the codec of a quality change to the engine', () => {
+		const {control, engine} = hostHarness();
+		const target = {fps: 60, bitrateBps: 5_000_000, maxWidth: 1920, maxHeight: 1080};
+		control.receive({kind: 'retarget', ...target, codec: 'av1'});
+		control.receive({kind: 'retarget', ...target});
+		control.receive({kind: 'retarget', ...target, codec: 'vp9'});
+		expect(engine.retarget.mock.calls).toStrictEqual([[{...target, codec: 'av1'}], [target]]);
 	});
 
 	it('passes bitrate, key frame and pause requests from the worker to the engine', () => {
@@ -182,6 +210,25 @@ describe('request', () => {
 	});
 });
 
+describe('codec', () => {
+	it('is kept by both readers, and left out when missing', () => {
+		const {sourceId: _sourceId, cursor: _cursor, ...target} = REQUEST;
+		for (const codec of ['h264', 'av1'] as const) {
+			expect(readLocalScreenShareRequest({...REQUEST, codec})).toStrictEqual({...REQUEST, codec});
+			expect(readLocalScreenShareTarget({...target, codec})).toStrictEqual({...target, codec});
+		}
+		expect(readLocalScreenShareRequest(REQUEST)).toStrictEqual({...REQUEST});
+		expect(readLocalScreenShareTarget(target)).toStrictEqual(target);
+	});
+
+	it('is refused by both readers when it is not one the engine knows', () => {
+		for (const codec of ['vp9', 'AV1', '', null, 1]) {
+			expect(readLocalScreenShareRequest({...REQUEST, codec})).toBeNull();
+			expect(readLocalScreenShareTarget({...REQUEST, codec})).toBeNull();
+		}
+	});
+});
+
 describe('preload', () => {
 	it("asks for a native share even when the server has not granted Fluxer's own voice engine", async () => {
 		const invoke = vi.fn(async () => ({ok: true, portId: 3}));
@@ -249,6 +296,12 @@ describe('LocalScreenShareLauncher', () => {
 		const result = await launcher.request(link(), REQUEST);
 		expect(result).toEqual({ok: true, portId: delivered[0]});
 		expect(processes[0].posted).toEqual([{type: 'localScreenShare', request: REQUEST}]);
+	});
+
+	it('gives the process the codec asked for', async () => {
+		const {launcher, processes, link} = launcherHarness();
+		await launcher.request(link(), {...REQUEST, codec: 'av1'});
+		expect(processes[0].posted).toEqual([{type: 'localScreenShare', request: {...REQUEST, codec: 'av1'}}]);
 	});
 
 	it('keeps the running share alive while the next one starts, and never more than those two', async () => {
