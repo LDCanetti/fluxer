@@ -3,7 +3,9 @@
 mod frame;
 mod gpu;
 
-use self::frame::{on_frame_arrived, service_frame_arrivals, service_frame_control};
+use self::frame::{
+    on_frame_arrived, release_kept_frame, service_frame_arrivals, service_frame_control,
+};
 use self::gpu::{WgcDevice, WgcGpu};
 use super::api::{self, BorderlessConsent};
 use super::nv12_gpu::Nv12OutputQuarantine;
@@ -11,6 +13,7 @@ use super::target::{self, WgcTarget, WindowState};
 use super::thread::WinRtApartment;
 use super::{EventGate, ScreenCaptureStarted, SessionOptionsApplied, WindowsFrameSink};
 use crate::capture::events::{CaptureCondition, CaptureEventKind};
+use crate::capture::gpu_backlog::KeptFrame;
 use crate::capture::recovery::{
     DeviceRecoveryDecision, DeviceRecoverySnapshot, DeviceRecoveryTracker,
     OUTPUT_REPAIR_ATTEMPTS_MAX, OutputRepairBudget, OutputRepairDecision,
@@ -407,6 +410,7 @@ pub(super) enum WgcDropReason {
     FrameAcquisitionFailure,
     FramePoolResize,
     Pacing,
+    GpuBacklog,
     Nv12OutputBackpressure,
     Nv12OutputQuarantine,
     ProcessingFailure,
@@ -419,6 +423,7 @@ struct WgcDropCounters {
     frame_acquisition_failure: AtomicU64,
     frame_pool_resize: AtomicU64,
     pacing: AtomicU64,
+    gpu_backlog: AtomicU64,
     nv12_output_backpressure: AtomicU64,
     nv12_output_quarantine: AtomicU64,
     processing_failure: AtomicU64,
@@ -433,6 +438,7 @@ impl WgcDropCounters {
             WgcDropReason::FrameAcquisitionFailure => &self.frame_acquisition_failure,
             WgcDropReason::FramePoolResize => &self.frame_pool_resize,
             WgcDropReason::Pacing => &self.pacing,
+            WgcDropReason::GpuBacklog => &self.gpu_backlog,
             WgcDropReason::Nv12OutputBackpressure => &self.nv12_output_backpressure,
             WgcDropReason::Nv12OutputQuarantine => &self.nv12_output_quarantine,
             WgcDropReason::ProcessingFailure => &self.processing_failure,
@@ -447,6 +453,7 @@ impl WgcDropCounters {
             frame_acquisition_failure: self.frame_acquisition_failure.load(Ordering::Acquire),
             frame_pool_resize: self.frame_pool_resize.load(Ordering::Acquire),
             pacing: self.pacing.load(Ordering::Acquire),
+            gpu_backlog: self.gpu_backlog.load(Ordering::Acquire),
             nv12_output_backpressure: self.nv12_output_backpressure.load(Ordering::Acquire),
             nv12_output_quarantine: self.nv12_output_quarantine.load(Ordering::Acquire),
             processing_failure: self.processing_failure.load(Ordering::Acquire),
@@ -462,6 +469,7 @@ pub struct WgcDropCounterSnapshot {
     pub frame_acquisition_failure: u64,
     pub frame_pool_resize: u64,
     pub pacing: u64,
+    pub gpu_backlog: u64,
     pub nv12_output_backpressure: u64,
     pub nv12_output_quarantine: u64,
     pub processing_failure: u64,
@@ -1443,22 +1451,25 @@ fn pump_until_stopped(
     frame_pool: &Direct3D11CaptureFramePool,
     stall: &mut StallClock,
 ) -> PumpExit {
+    let mut kept = KeptFrame::new();
     loop {
         if runtime.stop_requested.load(Ordering::Acquire) {
+            release_kept_frame(runtime, &mut kept);
             return PumpExit::Stopped;
         }
         if runtime.item_closed.swap(false, Ordering::AcqRel) {
+            release_kept_frame(runtime, &mut kept);
             return PumpExit::ItemClosed;
         }
-        service_frame_control(runtime, frame_pool);
+        service_frame_control(runtime, frame_pool, &mut kept);
         if !runtime.frame_control_armed.load(Ordering::Acquire) {
-            service_frame_arrivals(runtime, frame_pool);
+            service_frame_arrivals(runtime, frame_pool, &mut kept);
         }
         stall.observe(runtime);
         if runtime.frame_control_armed.load(Ordering::Acquire) {
             continue;
         }
-        std::thread::park_timeout(FRAME_STALL_POLL);
+        std::thread::park_timeout(kept.wait(FRAME_STALL_POLL));
     }
 }
 

@@ -8,9 +8,11 @@ use super::{
     WGC_MAX_CONSECUTIVE_FRAME_FAILURES, WGC_MAX_DIMENSION, WgcCaptureFormat, WgcDropReason,
     WgcFrameFailure, WgcFrameFailureKind, WgcRuntime, lock, pack_i32_pair, pack_u32_pair,
 };
+use crate::capture::gpu_backlog::KeptFrame;
 use crate::capture::win::nv12_gpu::{Nv12Conversion, Nv12ConvertedFrame, Nv12OutputQuarantine};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool};
 use windows::Graphics::DirectX::Direct3D11::{IDirect3DDevice, IDirect3DSurface};
 use windows::Graphics::SizeInt32;
@@ -25,9 +27,10 @@ pub(super) fn on_frame_arrived(runtime: &WgcRuntime) {
     runtime.signal_frame_arrival();
 }
 
-struct WgcNewestFrame {
+pub(super) struct WgcNewestFrame {
     frame: Direct3D11CaptureFrame,
     preceding_failure: Option<WgcFrameFailureReport>,
+    skipped_at: Option<Instant>,
 }
 
 enum WgcFrameDrainOutcome {
@@ -39,6 +42,7 @@ enum WgcFrameDrainOutcome {
 pub(super) fn service_frame_arrivals(
     runtime: &Arc<WgcRuntime>,
     frame_pool: &Direct3D11CaptureFramePool,
+    kept: &mut KeptFrame<WgcNewestFrame>,
 ) {
     if runtime.stop_requested.load(Ordering::Acquire) {
         return;
@@ -49,6 +53,7 @@ pub(super) fn service_frame_arrivals(
     let drained_sequence = runtime.frame_drained_sequence.load(Ordering::Acquire);
     let arrival_sequence = runtime.frame_arrival_sequence.load(Ordering::Acquire);
     if arrival_sequence == drained_sequence {
+        process_next_frame(runtime, kept, None);
         return;
     }
     assert!(arrival_sequence > drained_sequence);
@@ -68,7 +73,34 @@ pub(super) fn service_frame_arrivals(
             runtime.note_dropped_frame(WgcDropReason::FrameAcquisitionFailure);
             record_frame_failure(runtime, failure.failure, failure.recovery_required);
         }
-        WgcFrameDrainOutcome::Ready(newest) => process_worker_frame(runtime, newest),
+        WgcFrameDrainOutcome::Ready(newest) => process_next_frame(runtime, kept, Some(newest)),
+    }
+}
+
+fn process_next_frame(
+    runtime: &Arc<WgcRuntime>,
+    kept: &mut KeptFrame<WgcNewestFrame>,
+    newer: Option<WgcNewestFrame>,
+) {
+    let next = kept.next(newer, || lock(&runtime.gpu).admits_capture());
+    if let Some(superseded) = next.superseded {
+        release_frame(runtime, &superseded);
+    }
+    if let Some(frame) = next.process {
+        process_worker_frame(runtime, frame, kept);
+    }
+}
+
+pub(super) fn release_kept_frame(runtime: &WgcRuntime, kept: &mut KeptFrame<WgcNewestFrame>) {
+    if let Some(frame) = kept.clear() {
+        release_frame(runtime, &frame);
+    }
+}
+
+fn release_frame(runtime: &WgcRuntime, released: &WgcNewestFrame) {
+    if let Err(error) = released.frame.Close() {
+        let failure = WgcFrameFailure::hresult(WgcFrameFailureKind::FrameClose, error.code().0);
+        record_frame_failure(runtime, failure, false);
     }
 }
 
@@ -122,6 +154,7 @@ fn drain_newest_frame(
     WgcFrameDrainOutcome::Ready(WgcNewestFrame {
         frame: newest,
         preceding_failure,
+        skipped_at: None,
     })
 }
 
@@ -137,10 +170,15 @@ fn frame_acquisition_failure(
     WgcFrameFailureReport::new(failure)
 }
 
-fn process_worker_frame(runtime: &Arc<WgcRuntime>, newest: WgcNewestFrame) {
+fn process_worker_frame(
+    runtime: &Arc<WgcRuntime>,
+    newest: WgcNewestFrame,
+    kept: &mut KeptFrame<WgcNewestFrame>,
+) {
     let WgcNewestFrame {
         frame,
         preceding_failure,
+        skipped_at,
     } = newest;
     if runtime.stop_requested.load(Ordering::Acquire) {
         let close = frame.Close().map_err(|error| {
@@ -153,7 +191,7 @@ fn process_worker_frame(runtime: &Arc<WgcRuntime>, newest: WgcNewestFrame) {
     }
     let processing = match frame.ContentSize() {
         Ok(content_size) => match validate_frame_size(content_size) {
-            Ok(frame_size) => process_captured_frame(runtime, &frame, frame_size),
+            Ok(frame_size) => process_captured_frame(runtime, &frame, frame_size, skipped_at),
             Err(failure) => Err(WgcFrameFailureReport::new(failure)),
         },
         Err(error) => Err(WgcFrameFailureReport::new(WgcFrameFailure::hresult(
@@ -161,6 +199,21 @@ fn process_worker_frame(runtime: &Arc<WgcRuntime>, newest: WgcNewestFrame) {
             error.code().0,
         ))),
     };
+    if matches!(processing, Ok(WgcFrameProcessingOutcome::Skipped)) {
+        if skipped_at.is_none() {
+            runtime.note_dropped_frame(WgcDropReason::GpuBacklog);
+        }
+        if let Some(failure) = preceding_failure {
+            record_frame_failure(runtime, failure.failure, failure.recovery_required);
+        }
+        // This holds one of the pool's two buffers. The next frame lands in the other and frees it.
+        kept.keep(WgcNewestFrame {
+            frame,
+            preceding_failure: None,
+            skipped_at: skipped_at.or_else(|| Some(Instant::now())),
+        });
+        return;
+    }
     let close = frame
         .Close()
         .map_err(|error| WgcFrameFailure::hresult(WgcFrameFailureKind::FrameClose, error.code().0));
@@ -213,6 +266,7 @@ impl WgcFrameFailureReport {
 enum WgcFrameProcessingOutcome {
     Delivered,
     Dropped(WgcDropReason),
+    Skipped,
 }
 
 fn complete_captured_frame(
@@ -222,7 +276,7 @@ fn complete_captured_frame(
     close: Result<(), WgcFrameFailure>,
 ) -> Option<WgcFrameFailureReport> {
     let processing_failure = match processing {
-        Ok(WgcFrameProcessingOutcome::Delivered) => None,
+        Ok(WgcFrameProcessingOutcome::Delivered | WgcFrameProcessingOutcome::Skipped) => None,
         Ok(WgcFrameProcessingOutcome::Dropped(reason)) => {
             runtime.note_dropped_frame(reason);
             None
@@ -308,18 +362,25 @@ fn process_captured_frame(
     runtime: &Arc<WgcRuntime>,
     frame: &Direct3D11CaptureFrame,
     frame_size: WgcFrameSize,
+    skipped_at: Option<Instant>,
 ) -> Result<WgcFrameProcessingOutcome, WgcFrameFailureReport> {
     if request_frame_pool_resize(runtime, frame_size) {
         return Ok(WgcFrameProcessingOutcome::Dropped(
             WgcDropReason::FramePoolResize,
         ));
     }
+    if !lock(&runtime.gpu).admits_capture() {
+        return Ok(WgcFrameProcessingOutcome::Skipped);
+    }
     let timestamp_ticks = frame_timestamp_ticks(frame).map_err(WgcFrameFailureReport::new)?;
     let timestamp_ns = u64::try_from(timestamp_ticks)
         .unwrap_or(0)
         .saturating_mul(TIME_SPAN_TICK_NANOS);
-    if !runtime.claim_pacing_slot(timestamp_ns) {
-        return Ok(WgcFrameProcessingOutcome::Dropped(WgcDropReason::Pacing));
+    if !claim_pacing_slot(runtime, timestamp_ns, skipped_at) {
+        return Ok(match skipped_at {
+            Some(_) => WgcFrameProcessingOutcome::Skipped,
+            None => WgcFrameProcessingOutcome::Dropped(WgcDropReason::Pacing),
+        });
     }
     let timestamp_us = timestamp_ticks / TIME_SPAN_TICKS_PER_MICROSECOND;
     let surface = frame.Surface().map_err(|error| {
@@ -329,7 +390,26 @@ fn process_captured_frame(
         ))
     })?;
     let source_texture = surface_to_texture(&surface).map_err(WgcFrameFailureReport::new)?;
-    emit_nv12_from_texture(runtime, &source_texture, timestamp_us)
+    let outcome = emit_nv12_from_texture(runtime, &source_texture, timestamp_us)?;
+    Ok(match outcome {
+        WgcFrameProcessingOutcome::Dropped(WgcDropReason::Nv12OutputBackpressure)
+            if skipped_at.is_some() =>
+        {
+            WgcFrameProcessingOutcome::Skipped
+        }
+        outcome => outcome,
+    })
+}
+
+fn claim_pacing_slot(runtime: &WgcRuntime, timestamp_ns: u64, skipped_at: Option<Instant>) -> bool {
+    if runtime.claim_pacing_slot(timestamp_ns) {
+        return true;
+    }
+    // A kept frame may be the last one, so it also gets the slot that is due by now.
+    skipped_at.is_some_and(|skipped_at| {
+        let held_ns = u64::try_from(skipped_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        runtime.claim_pacing_slot(timestamp_ns.saturating_add(held_ns))
+    })
 }
 
 fn emit_nv12_from_texture(
@@ -475,6 +555,7 @@ impl Drop for WgcFrameControlArm<'_> {
 pub(super) fn service_frame_control(
     runtime: &Arc<WgcRuntime>,
     frame_pool: &Direct3D11CaptureFramePool,
+    kept: &mut KeptFrame<WgcNewestFrame>,
 ) {
     if !frame_control_work_pending(runtime) {
         return;
@@ -503,10 +584,12 @@ pub(super) fn service_frame_control(
         return;
     }
     if runtime.gpu_rebuild_requested.swap(false, Ordering::AcqRel) {
+        release_kept_frame(runtime, kept);
         rebuild_gpu(runtime, frame_pool);
         return;
     }
     if runtime.frame_pool_resize_requested.load(Ordering::Acquire) {
+        release_kept_frame(runtime, kept);
         recreate_requested_frame_pool(runtime, frame_pool);
     }
     drop(control_arm);

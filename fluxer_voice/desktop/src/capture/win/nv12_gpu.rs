@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use crate::capture::gpu_backlog::CompletionMarker;
 use crate::video::cpu_convert::{BgraSource, CpuFrameConverter, CpuOutput, Nv12Output};
 use crate::video::format::{VideoRect, aspect_fit_rect};
 use crate::video::lease::{
@@ -10,20 +11,21 @@ use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use windows::Win32::Foundation::{E_UNEXPECTED, RECT};
 use windows::Win32::Graphics::Direct3D11::D3D11_BOX;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ,
-    D3D11_CPU_ACCESS_WRITE, D3D11_FORMAT_SUPPORT_RENDER_TARGET,
+    D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_FORMAT_SUPPORT_RENDER_TARGET,
     D3D11_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT, D3D11_MAP_READ, D3D11_MAP_WRITE,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX,
-    D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0,
-    D3D11_VIDEO_COLOR_RGBA, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
-    D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
-    D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    ID3D11VideoContext, ID3D11VideoContext1, ID3D11VideoDevice, ID3D11VideoProcessor,
-    ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+    D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_TEX2D_VPIV,
+    D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
+    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Device,
+    ID3D11DeviceContext, ID3D11Query, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoContext1,
+    ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -46,6 +48,46 @@ const KEYED_MUTEX_WAIT_ABANDONED: i32 = 0x80;
 pub(super) enum Nv12InputColour {
     SdrGamma22,
     LinearScRgb,
+}
+
+/// Set by the graphics card once everything submitted before it is done.
+pub(super) struct GpuWorkMarker {
+    context: ID3D11DeviceContext,
+    query: ID3D11Query,
+}
+
+impl GpuWorkMarker {
+    fn place(device: &ID3D11Device, context: &ID3D11DeviceContext) -> Option<Self> {
+        let desc = D3D11_QUERY_DESC {
+            Query: D3D11_QUERY_EVENT,
+            MiscFlags: 0,
+        };
+        let mut query = None;
+        unsafe { device.CreateQuery(&desc, Some(&mut query)) }.ok()?;
+        let query = query?;
+        unsafe { context.End(&query) };
+        Some(Self {
+            context: context.clone(),
+            query,
+        })
+    }
+}
+
+impl CompletionMarker for GpuWorkMarker {
+    fn finished(&self) -> Option<bool> {
+        // GetData reports "not yet" as a success and leaves the value alone.
+        let mut done = BOOL(0);
+        unsafe {
+            self.context.GetData(
+                &self.query,
+                Some((&raw mut done).cast()),
+                size_of::<BOOL>() as u32,
+                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+            )
+        }
+        .ok()?;
+        Some(done.as_bool())
+    }
 }
 
 struct Nv12OutputSlot {
@@ -100,6 +142,7 @@ pub(super) struct Nv12GpuConverter {
     path: Nv12Path,
     output_slots: [Nv12OutputSlot; NV12_OUTPUT_SLOT_COUNT],
     output_quarantine: Option<Nv12OutputQuarantine>,
+    submitted_work: Option<GpuWorkMarker>,
     slot_cursor: usize,
     adapter_luid: u64,
     out_width: u32,
@@ -311,6 +354,7 @@ impl Nv12GpuConverter {
             path,
             output_slots,
             output_quarantine: None,
+            submitted_work: None,
             slot_cursor: 0,
             adapter_luid: request.adapter_luid,
             out_width: request.out_width,
@@ -324,6 +368,10 @@ impl Nv12GpuConverter {
             Nv12Path::VideoProcessor(_) => None,
             Nv12Path::Cpu(cpu) => Some(&cpu.reason),
         }
+    }
+
+    pub(super) fn take_submitted_work(&mut self) -> Option<GpuWorkMarker> {
+        self.submitted_work.take()
     }
 
     pub(super) fn copies_directly(&self, width: u32, height: u32) -> bool {
@@ -414,6 +462,7 @@ impl Nv12GpuConverter {
             }
         }
         let blt = write(self, slot_index);
+        self.submitted_work = GpuWorkMarker::place(&self.device, &self.context);
         unsafe { self.context.Flush() };
         if self.release_slot_to_consumer(slot_index).is_err() {
             drop(reservation);

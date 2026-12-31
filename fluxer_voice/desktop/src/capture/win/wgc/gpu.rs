@@ -3,15 +3,17 @@
 use super::{
     WGC_ADAPTER_LIMIT, WGC_MAX_DIMENSION, WGC_OUTPUT_LIMIT, WgcCaptureFormat, target_monitor,
 };
+use crate::capture::gpu_backlog::GpuBacklog;
 use crate::capture::win::hdr::{SDR_WHITE_NITS_DEFAULT, ToneMapPass, sdr_white_nits};
 use crate::capture::win::nv12_gpu::{
-    Nv12Conversion, Nv12ConversionRequest, Nv12GpuConverter, Nv12InputColour, Nv12SetupFailure,
-    Nv12VideoProcessorFailure,
+    GpuWorkMarker, Nv12Conversion, Nv12ConversionRequest, Nv12GpuConverter, Nv12InputColour,
+    Nv12SetupFailure, Nv12VideoProcessorFailure,
 };
 use crate::capture::win::target::WgcTarget;
 use crate::capture::win::thread::raise_gpu_thread_priority;
 use crate::video::gpu_scheduling::{HardwareScheduling, query_hardware_scheduling};
 use crate::video::lease::PixelFormat;
+use std::time::Instant;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
@@ -417,6 +419,8 @@ pub(super) struct WgcGpu {
     output_format: PixelFormat,
     stable: Option<StableInput>,
     cpu_reason: Option<String>,
+    backlog: GpuBacklog<GpuWorkMarker>,
+    backlog_origin: Instant,
 }
 
 unsafe impl Send for WgcGpu {}
@@ -428,6 +432,8 @@ impl WgcGpu {
             output_format,
             stable: None,
             cpu_reason: None,
+            backlog: GpuBacklog::new(),
+            backlog_origin: Instant::now(),
         }
     }
 
@@ -466,7 +472,17 @@ impl WgcGpu {
         self.device = device;
         self.stable = None;
         self.cpu_reason = None;
+        self.backlog.clear();
         Ok(())
+    }
+
+    fn backlog_now_us(&self) -> u64 {
+        u64::try_from(self.backlog_origin.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    pub(super) fn admits_capture(&mut self) -> bool {
+        let now_us = self.backlog_now_us();
+        self.backlog.admits(now_us)
     }
 
     pub(super) fn prepare(&mut self, request: WgcGpuPreparation) -> Result<WgcGpuPrepared, String> {
@@ -510,6 +526,22 @@ impl WgcGpu {
     }
 
     pub(super) fn convert(
+        &mut self,
+        request: WgcConversionRequest<'_>,
+    ) -> Result<Nv12Conversion, WgcGpuRuntimeFailure> {
+        let conversion = self.submit_conversion(request);
+        let submitted = self
+            .stable
+            .as_mut()
+            .and_then(|stable| stable.nv12.take_submitted_work());
+        if let Some(marker) = submitted {
+            let now_us = self.backlog_now_us();
+            self.backlog.submitted(marker, now_us);
+        }
+        conversion
+    }
+
+    fn submit_conversion(
         &mut self,
         request: WgcConversionRequest<'_>,
     ) -> Result<Nv12Conversion, WgcGpuRuntimeFailure> {
