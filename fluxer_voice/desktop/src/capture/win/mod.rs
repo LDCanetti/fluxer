@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 mod api;
+mod duplication;
 mod hdr;
 mod nv12_gpu;
 mod target;
