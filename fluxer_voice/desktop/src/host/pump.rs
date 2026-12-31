@@ -191,6 +191,8 @@ pub enum HostInput {
 pub struct EncodedVideo {
     pub meta: EncodedVideoMeta,
     pub data: Vec<u8>,
+    /// How many encoders the screen session had opened when it made this. Zero for video from the app.
+    pub encoder_opens: u32,
 }
 
 pub struct PumpInputs {
@@ -3469,7 +3471,7 @@ impl Pump {
         session: Option<&mut S>,
         now: Micros,
     ) {
-        let EncodedVideo { meta, data } = video;
+        let EncodedVideo { meta, data, .. } = video;
         let published = match meta.track {
             VideoTrack::Camera => self
                 .camera

@@ -398,6 +398,7 @@ impl FluxerVoiceNative {
         Ok(pump.push_video(EncodedVideo {
             meta,
             data: buffer.to_vec(),
+            encoder_opens: 0,
         }))
     }
 

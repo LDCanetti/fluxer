@@ -776,6 +776,7 @@ pub struct Session<B: CaptureBackend> {
     pending: Option<Pending<B>>,
     running: Option<Running<B>>,
     encoder: Option<Box<dyn ScreenEncoder>>,
+    encoder_opens: u32,
     opened_source: GpuFrameSource,
     opened_codecs: Vec<VideoRtpCodec>,
     reopen: bool,
@@ -820,6 +821,7 @@ impl<B: CaptureBackend> Session<B> {
             pending: None,
             running: None,
             encoder: None,
+            encoder_opens: 0,
             opened_source: GpuFrameSource::Host,
             opened_codecs: Vec::new(),
             reopen: true,
@@ -1390,6 +1392,7 @@ impl<B: CaptureBackend> Session<B> {
                     let frame_rate = encoder.settings().frame_rate;
                     self.pacer = FramePacer::new(screen_frame_interval(frame_rate));
                     self.encoder = Some(encoder);
+                    self.encoder_opens = self.encoder_opens.wrapping_add(1);
                     self.report_gpu_fallback();
                     self.reopen = false;
                     self.force_keyframe = true;
@@ -1623,6 +1626,7 @@ impl<B: CaptureBackend> Session<B> {
         if !self.shared.video.push(EncodedVideo {
             meta,
             data: unit.data,
+            encoder_opens: self.encoder_opens,
         }) {
             self.force_keyframe = true;
         }

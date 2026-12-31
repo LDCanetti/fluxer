@@ -22,6 +22,8 @@ const GENERATION: i64 = 1;
 const RTP_TICKS_PER_SECOND: u64 = 90_000;
 const MICROS_PER_SECOND: u64 = 1_000_000;
 const TARGET_BPS_MIN: u32 = 300_000;
+const REFUSED_KEYS_MAX: u32 = 5;
+const REFUSED_SECONDS_MAX: u64 = 5;
 const STOP_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -168,6 +170,15 @@ struct DeliveryState {
     ticks: u64,
     size: (u32, u32),
     av1: Av1Units,
+    encoder_opens: u32,
+    refused: Option<Refused>,
+}
+
+/// What was refused since the last unit that viewers could use.
+#[derive(Default)]
+struct Refused {
+    keys: u32,
+    ticks: u64,
 }
 
 struct Delivery {
@@ -186,6 +197,7 @@ impl Delivery {
         state.session += 1;
         state.awaiting_key = true;
         state.av1 = Av1Units::default();
+        state.refused = None;
         state.session
     }
 
@@ -200,7 +212,9 @@ impl Delivery {
         }
         // Read before the queues are emptied, so a last notice is never mistaken for a missing one.
         let finished = shared.finished();
-        while let Some(video) = shared.video.pop() {
+        while !state.done
+            && let Some(video) = shared.video.pop()
+        {
             self.video(&mut state, shared, video);
         }
         while let Some(notice) = shared.notices.pop() {
@@ -257,16 +271,41 @@ impl Delivery {
         }
     }
 
+    /// Without this the share would stay frozen while its numbers look fine.
+    fn give_up_on_refused(&self, state: &mut DeliveryState) {
+        if state.refused.as_ref().is_some_and(|refused| {
+            refused.keys >= REFUSED_KEYS_MAX
+                || refused.ticks >= REFUSED_SECONDS_MAX * RTP_TICKS_PER_SECOND
+        }) {
+            self.finish(
+                state,
+                LocalShareNotice::Failed {
+                    detail: "the encoder makes no key frame that viewers can use".to_owned(),
+                },
+            );
+        }
+    }
+
     fn video(&self, state: &mut DeliveryState, shared: &ScreenShared, video: EncodedVideo) {
         let rtp = video.meta.rtp_timestamp;
         let ahead = state.last_rtp.map_or(0, |last| rtp.wrapping_sub(last));
         // Half the range or more means the clock went back, which happens when a capture restarts.
         if ahead <= u32::MAX / 2 {
             state.ticks += u64::from(ahead);
+            if let Some(refused) = &mut state.refused {
+                // A longer gap is a pause, not an encoder at work.
+                refused.ticks += u64::from(ahead).min(RTP_TICKS_PER_SECOND);
+            }
         }
         state.last_rtp = Some(rtp);
         if state.awaiting_key && !video.meta.keyframe {
+            self.give_up_on_refused(state);
             return;
+        }
+        // Another encoder may need another sequence header, even at the same size.
+        if state.encoder_opens != video.encoder_opens {
+            state.encoder_opens = video.encoder_opens;
+            state.av1 = Av1Units::default();
         }
         // After a codec change, units of the old codec can still be waiting here.
         let codec = LocalShareCodec::from_rtp_id(video.meta.codec);
@@ -276,9 +315,12 @@ impl Delivery {
         };
         let (Some(codec), Some(data)) = (codec, data) else {
             state.awaiting_key = true;
+            state.refused.get_or_insert_default().keys += u32::from(video.meta.keyframe);
+            self.give_up_on_refused(state);
             shared.request_keyframe();
             return;
         };
+        state.refused = None;
         if video.meta.keyframe
             && let Some(stats) = shared.stats()
         {
@@ -595,6 +637,7 @@ mod tests {
 
     const AV1_DELIMITER: &[u8] = &[0x12, 0x00];
     const AV1_KEY: &[u8] = &[0x0A, 0x01, 0x07, 0x32, 0x01, 0x01];
+    const AV1_KEY_ALONE: &[u8] = &[0x32, 0x01, 0x01];
     const AV1_DELTA: &[u8] = &[0x32, 0x01, 0x00];
     const AV1_BROKEN: &[u8] = &[0x32, 0x05];
 
@@ -602,6 +645,8 @@ mod tests {
     struct EncoderLog {
         opened: Mutex<Vec<VideoRtpCodec>>,
         break_next_delta: AtomicBool,
+        break_keys: AtomicBool,
+        keys_alone: AtomicBool,
     }
 
     struct FakeEncoder(EncodeSettings, Arc<EncoderLog>);
@@ -610,6 +655,12 @@ mod tests {
         fn data(&self, keyframe: bool) -> Vec<u8> {
             if self.0.codec != VideoRtpCodec::Av1 {
                 return vec![u8::from(keyframe)];
+            }
+            if keyframe && self.1.break_keys.load(Ordering::Acquire) {
+                return AV1_BROKEN.to_vec();
+            }
+            if keyframe && self.1.keys_alone.load(Ordering::Acquire) {
+                return AV1_KEY_ALONE.to_vec();
             }
             if keyframe {
                 return [AV1_DELIMITER, AV1_KEY].concat();
@@ -935,41 +986,159 @@ mod tests {
         assert!(frames.iter().all(|frame| frame.data != AV1_BROKEN));
     }
 
-    #[test]
-    fn a_waiting_frame_keeps_the_codec_it_was_made_with() {
-        let seen = Arc::new(Seen::default());
-        let delivery = Delivery {
-            sink: seen.clone(),
-            state: Mutex::new(DeliveryState::default()),
-        };
-        let shared = ScreenShared::new(None);
-        for (index, (codec, keyframe, data)) in [
-            (VideoRtpCodec::Av1, true, AV1_KEY),
-            (VideoRtpCodec::Av1, false, AV1_BROKEN),
-            (VideoRtpCodec::Av1, false, AV1_DELTA),
-            (VideoRtpCodec::H264, true, &[1]),
-            (VideoRtpCodec::H264, false, &[0]),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            assert!(shared.video.push(EncodedVideo {
+    struct Units {
+        seen: Arc<Seen>,
+        delivery: Delivery,
+        shared: ScreenShared,
+        session: u64,
+        rtp: u32,
+    }
+
+    impl Units {
+        fn new() -> Self {
+            let seen = Arc::new(Seen::default());
+            let delivery = Delivery {
+                sink: seen.clone(),
+                state: Mutex::new(DeliveryState::default()),
+            };
+            let session = delivery.next_session();
+            Self {
+                seen,
+                delivery,
+                shared: ScreenShared::new(None),
+                session,
+                rtp: 0,
+            }
+        }
+
+        fn push(&mut self, codec: VideoRtpCodec, encoder_opens: u32, keyframe: bool, data: &[u8]) {
+            assert!(self.shared.video.push(EncodedVideo {
                 meta: EncodedVideoMeta {
                     track: VideoTrack::Screen,
                     layer: 0,
                     codec: u32::from(codec as u8),
                     keyframe,
-                    rtp_timestamp: index as u32 * 1_500,
+                    rtp_timestamp: self.rtp,
                     generation: GENERATION,
                     temporal_id: None,
                     temporal_layers: None,
                 },
                 data: data.to_vec(),
+                encoder_opens,
             }));
+            self.rtp += 1_500;
         }
-        let session = delivery.next_session();
-        delivery.deliver(session, &shared);
-        let frames = seen.frames.lock().unwrap();
+
+        fn deliver(&self) {
+            self.delivery.deliver(self.session, &self.shared);
+        }
+
+        fn failed(&self) -> bool {
+            matches!(
+                self.seen.notices().last(),
+                Some(LocalShareNotice::Failed { .. })
+            )
+        }
+    }
+
+    #[test]
+    fn an_encoder_without_usable_key_frames_fails_the_share() {
+        let (_share, seen, log) = spawn_share("av1-refused", LocalShareCodec::Av1, true);
+        wait_until("three frames", || seen.count() >= 3);
+        log.break_keys.store(true, Ordering::Release);
+        log.break_next_delta.store(true, Ordering::Release);
+        wait_until("the failure", || seen.notices().len() >= 2);
+        thread::sleep(QUIET);
+        assert!(matches!(
+            seen.notices().as_slice(),
+            [LocalShareNotice::Started, LocalShareNotice::Failed { .. }]
+        ));
+    }
+
+    #[test]
+    fn only_refused_key_frames_in_a_row_fail_the_share() {
+        for codec in [VideoRtpCodec::Av1, VideoRtpCodec::Vp8] {
+            let mut units = Units::new();
+            for _ in 1..REFUSED_KEYS_MAX {
+                units.push(codec, 1, true, AV1_BROKEN);
+            }
+            units.push(VideoRtpCodec::Av1, 1, true, AV1_KEY);
+            for _ in 1..REFUSED_KEYS_MAX {
+                units.push(codec, 1, true, AV1_BROKEN);
+            }
+            units.deliver();
+            assert!(!units.failed());
+            units.push(codec, 1, true, AV1_BROKEN);
+            units.push(VideoRtpCodec::Av1, 1, true, AV1_KEY);
+            units.deliver();
+            assert!(units.failed());
+            assert_eq!(units.seen.count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_share_fails_when_no_key_frame_follows_a_refused_unit() {
+        let mut units = Units::new();
+        units.push(VideoRtpCodec::Av1, 1, true, AV1_KEY);
+        units.push(VideoRtpCodec::Av1, 1, false, AV1_BROKEN);
+        // A share that nobody watched for a minute has not failed for a minute.
+        units.rtp += 60 * RTP_TICKS_PER_SECOND as u32;
+        for _ in 0..60 {
+            units.push(VideoRtpCodec::Av1, 1, false, AV1_DELTA);
+        }
+        units.deliver();
+        assert!(!units.failed());
+        for _ in 0..REFUSED_SECONDS_MAX {
+            for _ in 0..60 {
+                units.push(VideoRtpCodec::Av1, 1, false, AV1_DELTA);
+            }
+            units.deliver();
+        }
+        assert!(units.failed());
+    }
+
+    #[test]
+    fn a_reopened_encoder_does_not_get_the_old_sequence_header() {
+        let mut units = Units::new();
+        units.push(VideoRtpCodec::Av1, 1, true, AV1_KEY);
+        units.push(VideoRtpCodec::Av1, 1, true, AV1_KEY_ALONE);
+        units.push(VideoRtpCodec::Av1, 2, true, AV1_KEY_ALONE);
+        units.deliver();
+        assert_eq!(units.seen.count(), 2);
+        assert_eq!(units.seen.frame_at(1).data, AV1_KEY);
+    }
+
+    #[test]
+    fn a_smaller_size_counts_as_a_reopened_encoder() {
+        let (mut share, seen, log) = spawn_share("av1-smaller", LocalShareCodec::Av1, true);
+        wait_until("two frames", || seen.count() >= 2);
+        log.keys_alone.store(true, Ordering::Release);
+        share
+            .retarget(LocalShareTarget {
+                max_width: 640,
+                max_height: 360,
+                ..target(LocalShareCodec::Av1)
+            })
+            .unwrap();
+        wait_until("the failure", || seen.notices().len() >= 2);
+        assert_eq!(seen.key_after(1), None);
+        assert_eq!(starts("av1-smaller"), 1);
+    }
+
+    #[test]
+    fn a_waiting_frame_keeps_the_codec_it_was_made_with() {
+        let mut units = Units::new();
+        for (codec, keyframe, data) in [
+            (VideoRtpCodec::Av1, true, AV1_KEY),
+            (VideoRtpCodec::Av1, false, AV1_BROKEN),
+            (VideoRtpCodec::Av1, false, AV1_DELTA),
+            (VideoRtpCodec::H264, true, &[1]),
+            (VideoRtpCodec::H264, false, &[0]),
+        ] {
+            units.push(codec, 1, keyframe, data);
+        }
+        units.deliver();
+        let frames = units.seen.frames.lock().unwrap();
         let delivered: Vec<_> = frames
             .iter()
             .map(|frame| (frame.codec, frame.keyframe, frame.data.as_slice()))
