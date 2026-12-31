@@ -3,7 +3,7 @@
 use crate::capture::source_id::{DesktopSourceId, ScreenIdentity};
 use crate::capture::stall::{ForegroundMode, ForegroundProbe};
 use crate::capture::window_match::{
-    LastSeen, Replacement, WindowCandidate, WindowIdentity, pick_replacement,
+    LastSeen, OpenWindow, Replacement, WindowCandidate, WindowIdentity, pick_replacement,
 };
 use std::ffi::c_void;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
@@ -177,7 +177,7 @@ pub(super) fn window_identity(raw: isize) -> Result<WindowIdentity, String> {
 }
 
 /// The top-level windows of a process, hidden ones too. None when the list may be incomplete.
-pub(super) fn process_windows(process_id: u32) -> Option<Vec<isize>> {
+fn process_windows(process_id: u32) -> Option<Vec<isize>> {
     struct Search {
         process_id: u32,
         windows: Vec<isize>,
@@ -201,6 +201,19 @@ pub(super) fn process_windows(process_id: u32) -> Option<Vec<isize>> {
     };
     unsafe { EnumWindows(Some(collect), LPARAM(&mut search as *mut Search as isize)) }.ok()?;
     Some(search.windows)
+}
+
+/// What a look at the shared window records of the windows around it.
+pub(super) fn open_windows(process_id: u32) -> Option<Vec<OpenWindow>> {
+    let windows = process_windows(process_id)?.into_iter().map(|raw| {
+        let window = HWND(raw as *mut c_void);
+        OpenWindow {
+            handle: raw,
+            class_name: window_class_name(window),
+            visible: unsafe { IsWindowVisible(window) }.as_bool(),
+        }
+    });
+    Some(windows.collect())
 }
 
 pub(super) fn find_replacement_window(

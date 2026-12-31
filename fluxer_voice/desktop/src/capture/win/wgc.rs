@@ -24,8 +24,8 @@ use crate::capture::recovery::{
 use crate::capture::source_switch::MonotonicStamp;
 use crate::capture::stall::{FRAME_STALL_POLL, FrameStallDetector, StallProbe, StallTransition};
 use crate::capture::window_match::{
-    LastSeen, Replacement, WINDOW_CHECK_INTERVAL, WINDOW_REACQUIRE_LIMIT, WINDOW_REACQUIRE_POLL,
-    WINDOW_REACQUIRE_WINDOW, WindowIdentity,
+    LastSeen, Replacement, ReplacementConfirmation, WINDOW_CHECK_INTERVAL, WINDOW_REACQUIRE_LIMIT,
+    WINDOW_REACQUIRE_POLL, WINDOW_REACQUIRE_WINDOW, WindowIdentity,
 };
 use crate::rt::{
     LazyRealtimePriorityGuard, PriorityAcquireOutcome, PriorityOutcomeProbe, PriorityProfile,
@@ -688,7 +688,7 @@ impl WgcRuntime {
         watch.last_seen = self.window_identity.as_ref().map(|identity| LastSeen {
             at: now,
             title,
-            windows: target::process_windows(identity.process_id),
+            windows: target::open_windows(identity.process_id),
         });
         false
     }
@@ -1645,11 +1645,13 @@ fn reacquire_window(
         return WindowReacquire::NotFound;
     };
     let deadline = Instant::now() + WINDOW_REACQUIRE_WINDOW;
+    let mut confirmation = ReplacementConfirmation::default();
     loop {
         if runtime.stop_requested.load(Ordering::Acquire) {
             return WindowReacquire::Stopped;
         }
-        match target::find_replacement_window(identity, last_seen, previous) {
+        let picked = target::find_replacement_window(identity, last_seen, previous);
+        match confirmation.observe(picked, Instant::now()) {
             Replacement::Found(raw) => return WindowReacquire::Found(raw),
             Replacement::Uncertain => return WindowReacquire::NotFound,
             Replacement::NotYet => {}
@@ -2203,7 +2205,12 @@ mod tests {
         let seen = seen.expect("a look");
         assert_eq!(seen.title.as_deref(), Some("renamed"));
         let windows = seen.windows.expect("a list");
-        assert!(windows.contains(&(window.0 as isize)) && windows.contains(&(other.0 as isize)));
+        for window in [window, other] {
+            let seen = windows.iter().find(|seen| seen.handle == window.0 as isize);
+            let seen = seen.expect("an open window");
+            assert_eq!(seen.class_name.as_deref(), Some("Static"));
+            assert!(!seen.visible);
+        }
         for window in [window, other] {
             unsafe { DestroyWindow(window) }.expect("closed");
         }
