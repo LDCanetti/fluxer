@@ -14,6 +14,12 @@ const MIN_CONNECTION_SHARE = 0.1;
 // Averages the other traffic over about a second.
 const OTHER_TRAFFIC_WEIGHT = 0.2;
 
+const MIN_CHANGE = 0.1;
+const SMALL_DROP_LASTS_MS = 2000;
+const RISE_WAIT_MS = 1000;
+// Without this wait, a connection that hovers just around the maximum would change the bitrate all the time.
+const SMALL_RISE_AFTER_DROP_MS = 30_000;
+
 // The placeholder's own limits must never hold the engine's frames back.
 const CARRIER_BITRATE_SHARE = 1.5;
 const CARRIER_MAX_FPS = 240;
@@ -113,30 +119,37 @@ export class NativeFrames {
 
 	unfollow(): void {
 		clearInterval(this.following);
+		this.following = undefined;
 	}
 
 	private follow(sender: Pick<RTCRtpSender, 'getStats'>): void {
 		this.unfollow();
 		if (this.closed) return;
-		this.sendTarget(sendBitrate(undefined, this.maxBitrateBps));
+		const steps = new BitrateSteps();
+		const aim = (wantedBps: number): void => {
+			const bitrateBps = steps.next(wantedBps, this.maxBitrateBps, performance.now());
+			if (bitrateBps !== undefined) this.sendTarget(bitrateBps);
+		};
+		aim(sendBitrate(undefined, this.maxBitrateBps));
 		let previous: ConnectionSample | undefined;
 		let othersBps = 0;
-		this.following = setInterval(async () => {
+		const following = setInterval(async () => {
 			const sample = connectionSample(await sender.getStats().catch(() => undefined));
-			if (sample === undefined) return;
+			if (sample === undefined || this.following !== following) return;
 			const seconds = previous === undefined ? 0 : (sample.atMs - previous.atMs) / 1000;
 			if (previous !== undefined && seconds > 0) {
 				const bps = ((sample.otherBytes - previous.otherBytes) * 8) / seconds;
 				othersBps += (bps - othersBps) * OTHER_TRAFFIC_WEIGHT;
 			}
 			previous = sample;
-			this.sendTarget(sendBitrate(sample.limitBps, this.maxBitrateBps, Math.max(0, othersBps)));
+			aim(sendBitrate(sample.limitBps, this.maxBitrateBps, Math.max(0, othersBps)));
 		}, FOLLOW_MS);
+		this.following = following;
 	}
 
 	close(): void {
 		if (this.closed) return;
-		clearInterval(this.following);
+		this.unfollow();
 		this.post({kind: 'closeNativeFrames', data: {id: this.id}});
 		this.closed = true;
 		if (this.worker === undefined) this.options.port.close();
@@ -158,6 +171,36 @@ export function sendBitrate(connectionLimitBps: number | undefined, maxBitrateBp
 			? START_BITRATE_BPS
 			: Math.max(connectionLimitBps * CONNECTION_SHARE - othersBps, connectionLimitBps * MIN_CONNECTION_SHARE);
 	return Math.round(Math.min(wanted, maxBitrateBps));
+}
+
+/** Decides which targets reach the engine: on NVIDIA every bitrate change costs a key frame, however small it is. */
+export class BitrateSteps {
+	private sentBps: number | undefined;
+	private changedAt = Number.NEGATIVE_INFINITY;
+	private droppedAt = Number.NEGATIVE_INFINITY;
+	private belowSince: number | undefined;
+
+	/** Returns the target to send now, if any. */
+	next(wantedBps: number, maxBps: number, nowMs: number): number | undefined {
+		const {sentBps} = this;
+		if (sentBps === undefined) {
+			this.sentBps = wantedBps;
+			return wantedBps;
+		}
+		const drop = wantedBps < sentBps;
+		this.belowSince = drop ? (this.belowSince ?? nowMs) : undefined;
+		const big = Math.abs(wantedBps - sentBps) >= sentBps * MIN_CHANGE;
+		const due = drop
+			? big || nowMs - (this.belowSince ?? nowMs) >= SMALL_DROP_LASTS_MS
+			: nowMs - this.changedAt >= RISE_WAIT_MS &&
+				(big || (wantedBps >= maxBps && nowMs - this.droppedAt >= SMALL_RISE_AFTER_DROP_MS));
+		if (!due || wantedBps === sentBps) return undefined;
+		this.sentBps = wantedBps;
+		this.changedAt = nowMs;
+		if (drop) this.droppedAt = nowMs;
+		this.belowSince = undefined;
+		return wantedBps;
+	}
 }
 
 interface ConnectionSample {
