@@ -59,6 +59,8 @@ pub struct NextFrame<F> {
     pub process: Option<F>,
     /// Release it before processing, so the capture source has its buffer back.
     pub superseded: Option<F>,
+    /// Set for a kept frame and for the one that replaces it, as either may be the last picture.
+    pub must_deliver: bool,
 }
 
 impl<F> Default for NextFrame<F> {
@@ -66,6 +68,7 @@ impl<F> Default for NextFrame<F> {
         Self {
             process: None,
             superseded: None,
+            must_deliver: false,
         }
     }
 }
@@ -81,10 +84,20 @@ impl<F> KeptFrame<F> {
         self.frame = Some(frame);
     }
 
+    /// Hands the frame back when it may be dropped.
+    pub fn refused(&mut self, frame: F, must_deliver: bool) -> Option<F> {
+        if !must_deliver {
+            return Some(frame);
+        }
+        self.keep(frame);
+        None
+    }
+
     pub fn next(&mut self, newer: Option<F>, admitted: impl FnOnce() -> bool) -> NextFrame<F> {
         if newer.is_some() {
             return NextFrame {
                 process: newer,
+                must_deliver: self.frame.is_some(),
                 superseded: self.frame.take(),
             };
         }
@@ -94,6 +107,7 @@ impl<F> KeptFrame<F> {
         NextFrame {
             process: self.frame.take(),
             superseded: None,
+            must_deliver: true,
         }
     }
 
@@ -208,6 +222,29 @@ mod tests {
         assert_eq!(next.superseded, Some("older"));
         kept.keep("newer");
         assert_eq!(kept.next(None, || true).process, Some("newer"));
+    }
+
+    #[test]
+    fn a_newer_frame_that_replaced_a_kept_one_is_itself_kept_when_refused() {
+        let mut kept = KeptFrame::new();
+        kept.keep("older");
+        let next = kept.next(Some("newer"), || true);
+        assert!(next.must_deliver);
+        assert_eq!(kept.refused("newer", next.must_deliver), None);
+        let retry = kept.next(None, || true);
+        assert_eq!(retry.process, Some("newer"));
+        assert!(retry.must_deliver);
+    }
+
+    #[test]
+    fn the_obligation_ends_with_the_delivery() {
+        let mut kept = KeptFrame::new();
+        kept.keep("older");
+        assert!(kept.next(Some("newer"), || true).must_deliver);
+        let next = kept.next(Some("later"), || true);
+        assert!(!next.must_deliver);
+        assert_eq!(kept.refused("later", next.must_deliver), Some("later"));
+        assert_eq!(kept.next(None, || true), NextFrame::default());
     }
 
     #[test]
