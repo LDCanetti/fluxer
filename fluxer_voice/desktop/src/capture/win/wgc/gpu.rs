@@ -25,6 +25,8 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
+#[cfg(test)]
+use windows::Win32::Graphics::Dxgi::IDXGIFactory4;
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIAdapter, IDXGIDevice, IDXGIFactory1,
 };
@@ -157,6 +159,15 @@ impl WgcDevice {
             sdr_white_nits,
             warnings,
         })
+    }
+
+    /// A device that needs no graphics card or screen.
+    #[cfg(test)]
+    pub(super) fn software() -> Self {
+        let factory = unsafe { CreateDXGIFactory1::<IDXGIFactory4>() }.expect("a DXGI factory");
+        let adapter = unsafe { factory.EnumWarpAdapter::<IDXGIAdapter>() }.expect("WARP");
+        Self::create_on_adapter(&adapter, HMONITOR::default(), WgcCaptureFormat::SdrBgra8)
+            .expect("a WARP device")
     }
 
     pub(super) fn take_warnings(&mut self) -> Vec<String> {

@@ -423,13 +423,17 @@ fn process_captured_frame(
         ))
     })?;
     let source_texture = surface_to_texture(&surface).map_err(WgcFrameFailureReport::new)?;
-    emit_nv12_from_texture(
+    let outcome = emit_nv12_from_texture(
         runtime,
         &source_texture,
         timestamp_us,
         stamp,
-        report_gpu_rebuild_failure,
-    )
+        report_gpu_preparation_failure,
+    )?;
+    if matches!(outcome, WgcFrameProcessingOutcome::Delivered) {
+        runtime.note_captured_frame_delivered();
+    }
+    Ok(outcome)
 }
 
 pub(super) enum DuplicatedPictureOutcome {
@@ -634,25 +638,26 @@ impl Drop for WgcFrameControlArm<'_> {
     }
 }
 
+/// True when the capture device was replaced.
 pub(super) fn service_frame_control(
     runtime: &Arc<WgcRuntime>,
     frame_pool: &Direct3D11CaptureFramePool,
     kept: &mut KeptFrame<WgcNewestFrame>,
     second: &mut SecondSource,
-) {
+) -> bool {
     if !frame_control_work_pending(runtime) {
-        return;
+        return false;
     }
     runtime.frame_control_armed.store(true, Ordering::Release);
-    let control_arm = WgcFrameControlArm { runtime };
+    let _control_arm = WgcFrameControlArm { runtime };
     if runtime.stop_requested.load(Ordering::Acquire) {
-        return;
+        return false;
     }
     if let Some(failure) = runtime.pending_frame_failures.recovery.take() {
         runtime.request_device_recovery(&failure.message());
     }
     if runtime.stop_requested.load(Ordering::Acquire) {
-        return;
+        return false;
     }
     if let Some(failure) = runtime.pending_frame_failures.diagnostic.take() {
         runtime.diagnostic(&failure.message());
@@ -664,56 +669,28 @@ pub(super) fn service_frame_control(
         runtime.request_nv12_output_repair(quarantine);
     }
     if runtime.stop_requested.load(Ordering::Acquire) {
-        return;
+        return false;
     }
     if runtime.gpu_rebuild_requested.swap(false, Ordering::AcqRel) {
         release_kept_frame(runtime, kept);
         second.abandon("the capture device is being replaced");
-        rebuild_gpu(runtime, frame_pool);
-        return;
+        return match rebuild_gpu(runtime) {
+            Ok(()) => true,
+            Err(error) => {
+                runtime.report_failed_rebuild(&error);
+                false
+            }
+        };
     }
     if runtime.frame_pool_resize_requested.load(Ordering::Acquire) {
         release_kept_frame(runtime, kept);
         recreate_requested_frame_pool(runtime, frame_pool);
     }
-    drop(control_arm);
+    false
 }
 
-fn rebuild_gpu(runtime: &Arc<WgcRuntime>, frame_pool: &Direct3D11CaptureFramePool) {
-    let size = match requested_pool_size(runtime) {
-        Ok(size) => size,
-        Err(error) => {
-            report_gpu_rebuild_failure(runtime, &error);
-            return;
-        }
-    };
-    let recreation = match rebuild_gpu_resources(runtime, frame_pool, size) {
-        Ok(recreation) => recreation,
-        Err(error) => {
-            report_gpu_rebuild_failure(runtime, &error);
-            return;
-        }
-    };
-    runtime.reset_frame_failures();
-    runtime
-        .device_rebuild_awaiting_frame
-        .store(true, Ordering::Release);
-    if let Some(error) = recreation.hdr_failure {
-        runtime.diagnostic(&format!(
-            "WGC HDR device rebuild failed, using SDR: {error}"
-        ));
-    }
-    runtime.diagnostic(&format!(
-        "WGC D3D11 device and frame pool rebuilt for {}x{}",
-        size.Width, size.Height
-    ));
-}
-
-fn rebuild_gpu_resources(
-    runtime: &Arc<WgcRuntime>,
-    frame_pool: &Direct3D11CaptureFramePool,
-    size: SizeInt32,
-) -> Result<WgcFramePoolRecreation, String> {
+/// The new device needs a new session: after a Recreate onto another device, frames never arrive again.
+fn rebuild_gpu(runtime: &WgcRuntime) -> Result<(), String> {
     let mut device = WgcDevice::create(runtime.target(), runtime.capture_format())
         .map_err(|error| format!("WGC D3D11 device rebuild failed: {error}"))?;
     let replacement_adapter_luid = device.adapter_luid();
@@ -726,15 +703,14 @@ fn rebuild_gpu_resources(
     for warning in device.take_warnings() {
         runtime.diagnostic(&format!("WGC device: {warning}"));
     }
-    let winrt_device = device.winrt_device();
-    let recreation =
-        recreate_frame_pool_for_device(frame_pool, &winrt_device, runtime.capture_format(), size)
-            .map_err(|error| format!("WGC frame pool device rebuild failed: {error}"))?;
-    let replaced = lock(&runtime.gpu).replace_device(device);
-    store_frame_pool_state(runtime, size, recreation.capture_format);
-    replaced
+    lock(&runtime.gpu)
+        .replace_device(device)
         .map_err(|error| format!("WGC GPU replacement after device rebuild failed: {error}"))?;
-    Ok(recreation)
+    runtime.reset_frame_failures();
+    runtime
+        .device_rebuild_awaiting_frame
+        .store(true, Ordering::Release);
+    Ok(())
 }
 
 fn gpu_preparation(
@@ -775,7 +751,7 @@ fn store_frame_pool_state(runtime: &WgcRuntime, size: SizeInt32, capture_format:
         .store(false, Ordering::Release);
 }
 
-fn requested_pool_size(runtime: &WgcRuntime) -> Result<SizeInt32, String> {
+pub(super) fn requested_pool_size(runtime: &WgcRuntime) -> Result<SizeInt32, String> {
     let stored = if runtime.frame_pool_resize_requested.load(Ordering::Acquire) {
         SizeInt32 {
             Width: runtime.pending_pool_width.load(Ordering::Acquire),
@@ -797,7 +773,7 @@ fn requested_pool_size(runtime: &WgcRuntime) -> Result<SizeInt32, String> {
         })
 }
 
-fn report_gpu_rebuild_failure(runtime: &Arc<WgcRuntime>, detail: &str) {
+fn report_gpu_preparation_failure(runtime: &Arc<WgcRuntime>, detail: &str) {
     runtime.diagnostic(detail);
     runtime.request_device_recovery(detail);
 }

@@ -5,7 +5,8 @@ mod gpu;
 mod second_source;
 
 use self::frame::{
-    on_frame_arrived, release_kept_frame, service_frame_arrivals, service_frame_control,
+    on_frame_arrived, release_kept_frame, requested_pool_size, service_frame_arrivals,
+    service_frame_control,
 };
 use self::gpu::{WgcDevice, WgcGpu};
 use self::second_source::{SecondSource, frames_offered};
@@ -816,6 +817,10 @@ impl WgcRuntime {
         self.last_height.store(height, Ordering::Release);
         self.last_timestamp_us
             .store(timestamp_us, Ordering::Release);
+    }
+
+    /// Ends a recovery. A duplicated picture does not, as it says nothing about the new session.
+    fn note_captured_frame_delivered(&self) {
         let cleared = self.device_rebuild_awaiting_frame.compare_exchange(
             true,
             false,
@@ -929,6 +934,16 @@ impl WgcRuntime {
             DeviceRecoveryDecision::Stop { message } => {
                 self.stop_with_outcome(WgcTerminalOutcome::Failed(format!("WGC {message}")));
             }
+        }
+    }
+
+    fn report_failed_rebuild(&self, failure: &str) {
+        self.diagnostic(failure);
+        if target::exists(self.target()) {
+            self.request_device_recovery(failure);
+        } else {
+            // The failed rebuild may have left no session that could tell.
+            self.on_item_closed();
         }
     }
 
@@ -1208,18 +1223,7 @@ fn capture_thread(
         started.session.border_required,
         started.session.borderless_consent.as_str(),
     ));
-    let mut stall = StallClock::new(&runtime);
-    while let PumpExit::ItemClosed = pump_until_stopped(&runtime, &pipeline.frame_pool, &mut stall)
-    {
-        match follow_recreated_window(&runtime, &mut pipeline) {
-            Ok(()) => {}
-            Err(WgcTerminalOutcome::Clean) => break,
-            Err(outcome) => {
-                runtime.stop_with_outcome(outcome);
-                break;
-            }
-        }
-    }
+    capture_until_stopped(&runtime, &mut pipeline);
     let shutdown = pipeline.shutdown();
     let mut outcome = runtime.take_terminal_outcome();
     if let Err(error) = shutdown {
@@ -1396,7 +1400,8 @@ impl WgcPipeline {
     }
 
     fn startup_error(&mut self, primary: String) -> String {
-        match self.shutdown() {
+        // Not a shutdown, which would stop a share whose failed rebuild may be tried again.
+        match self.release() {
             Ok(()) => primary,
             Err(cleanup) => format!("{primary}; WGC startup cleanup failed: {cleanup}"),
         }
@@ -1405,7 +1410,7 @@ impl WgcPipeline {
 
 impl Drop for WgcPipeline {
     fn drop(&mut self) {
-        if let Err(error) = self.shutdown() {
+        if let Err(error) = self.release() {
             eprintln!("fluxer-voice: {error}");
         }
     }
@@ -1414,6 +1419,7 @@ impl Drop for WgcPipeline {
 enum PumpExit {
     Stopped,
     ItemClosed,
+    DeviceRebuilt,
 }
 
 enum WindowReacquire {
@@ -1456,14 +1462,48 @@ impl StallClock {
     }
 }
 
+fn capture_until_stopped(runtime: &Arc<WgcRuntime>, pipeline: &mut WgcPipeline) {
+    let mut stall = StallClock::new(runtime);
+    let mut second = SecondSource::new(runtime);
+    let mut stamp = MonotonicStamp::default();
+    loop {
+        match pump_until_stopped(
+            runtime,
+            &pipeline.frame_pool,
+            &mut stall,
+            &mut second,
+            &mut stamp,
+        ) {
+            PumpExit::Stopped => return,
+            PumpExit::DeviceRebuilt => {
+                if let Err(error) = capture_with_rebuilt_device(runtime, pipeline) {
+                    runtime.report_failed_rebuild(&error);
+                }
+            }
+            PumpExit::ItemClosed => {
+                match follow_recreated_window(runtime, pipeline) {
+                    Ok(()) => {}
+                    Err(WgcTerminalOutcome::Clean) => return,
+                    Err(outcome) => {
+                        runtime.stop_with_outcome(outcome);
+                        return;
+                    }
+                }
+                second = SecondSource::new(runtime);
+                stamp = MonotonicStamp::default();
+            }
+        }
+    }
+}
+
 fn pump_until_stopped(
     runtime: &Arc<WgcRuntime>,
     frame_pool: &Direct3D11CaptureFramePool,
     stall: &mut StallClock,
+    second: &mut SecondSource,
+    stamp: &mut MonotonicStamp,
 ) -> PumpExit {
     let mut kept = KeptFrame::new();
-    let mut second = SecondSource::new(runtime);
-    let mut stamp = MonotonicStamp::default();
     loop {
         if runtime.stop_requested.load(Ordering::Acquire) {
             release_kept_frame(runtime, &mut kept);
@@ -1473,13 +1513,15 @@ fn pump_until_stopped(
             release_kept_frame(runtime, &mut kept);
             return PumpExit::ItemClosed;
         }
-        service_frame_control(runtime, frame_pool, &mut kept, &mut second);
+        if service_frame_control(runtime, frame_pool, &mut kept, second) {
+            return PumpExit::DeviceRebuilt;
+        }
         second.update(runtime, stall, &mut kept);
         if !runtime.frame_control_armed.load(Ordering::Acquire) {
-            if second.deliver(runtime, &mut stamp) {
+            if second.deliver(runtime, stamp) {
                 continue;
             }
-            service_frame_arrivals(runtime, frame_pool, &mut kept, &mut stamp);
+            service_frame_arrivals(runtime, frame_pool, &mut kept, stamp);
         }
         if runtime.frame_control_armed.load(Ordering::Acquire) {
             continue;
@@ -1511,6 +1553,41 @@ fn reacquire_window(runtime: &WgcRuntime, previous: isize) -> WindowReacquire {
     }
 }
 
+/// Frames that still wait in the released pool are dropped with it.
+fn release_session(runtime: &WgcRuntime, pipeline: &mut WgcPipeline) -> Result<(), String> {
+    pipeline.release()?;
+    runtime.frame_drained_sequence.store(
+        runtime.frame_arrival_sequence.load(Ordering::Acquire),
+        Ordering::Release,
+    );
+    Ok(())
+}
+
+fn capture_with_rebuilt_device(
+    runtime: &Arc<WgcRuntime>,
+    pipeline: &mut WgcPipeline,
+) -> Result<(), String> {
+    release_session(runtime, pipeline)
+        .map_err(|error| format!("WGC capture on the replaced device did not release: {error}"))?;
+    let pool_size = requested_pool_size(runtime)?;
+    let (next, _) = create_capture_item(runtime.target())
+        .and_then(|capture_item| build_pipeline_sized(runtime, capture_item, pool_size))
+        .map_err(|error| format!("WGC could not capture with the rebuilt device: {error}"))?;
+    *pipeline = next;
+    runtime
+        .frame_pool_resize_requested
+        .store(false, Ordering::Release);
+    // Nothing tells of a close between the release and the new session.
+    if !target::exists(runtime.target()) {
+        return Err("the captured source closed during the device rebuild".to_owned());
+    }
+    runtime.diagnostic(&format!(
+        "WGC D3D11 device and capture session rebuilt for {}x{}",
+        pool_size.Width, pool_size.Height
+    ));
+    Ok(())
+}
+
 fn follow_recreated_window(
     runtime: &Arc<WgcRuntime>,
     pipeline: &mut WgcPipeline,
@@ -1521,15 +1598,11 @@ fn follow_recreated_window(
     };
     let attempt = runtime.window_reacquires.fetch_add(1, Ordering::AcqRel) + 1;
     assert!(attempt <= WINDOW_REACQUIRE_LIMIT);
-    if let Err(error) = pipeline.release() {
-        return Err(WgcTerminalOutcome::Failed(format!(
+    release_session(runtime, pipeline).map_err(|error| {
+        WgcTerminalOutcome::Failed(format!(
             "WGC capture of the closed window did not release: {error}"
-        )));
-    }
-    runtime.frame_drained_sequence.store(
-        runtime.frame_arrival_sequence.load(Ordering::Acquire),
-        Ordering::Release,
-    );
+        ))
+    })?;
     let replacement = match reacquire_window(runtime, previous) {
         WindowReacquire::Found(raw) => raw,
         WindowReacquire::NotFound => {
@@ -1558,11 +1631,19 @@ fn build_pipeline(
     capture_item: GraphicsCaptureItem,
 ) -> Result<(WgcPipeline, SessionOptionsApplied), String> {
     let (initial_width, initial_height) = target_initial_size(runtime.target(), &capture_item)?;
-    let winrt_device = lock(&runtime.gpu).winrt_device();
     let pool_size = SizeInt32 {
         Width: initial_width as i32,
         Height: initial_height as i32,
     };
+    build_pipeline_sized(runtime, capture_item, pool_size)
+}
+
+fn build_pipeline_sized(
+    runtime: &Arc<WgcRuntime>,
+    capture_item: GraphicsCaptureItem,
+    pool_size: SizeInt32,
+) -> Result<(WgcPipeline, SessionOptionsApplied), String> {
+    let winrt_device = lock(&runtime.gpu).winrt_device();
     let creation =
         create_frame_pool_with_fallback(&winrt_device, runtime.capture_format(), pool_size)?;
     if let Some(error) = creation.hdr_failure.as_ref() {
@@ -1571,12 +1652,10 @@ fn build_pipeline(
         ));
     }
     runtime.set_capture_format(creation.capture_format);
-    runtime
-        .pool_width
-        .store(initial_width as i32, Ordering::Release);
+    runtime.pool_width.store(pool_size.Width, Ordering::Release);
     runtime
         .pool_height
-        .store(initial_height as i32, Ordering::Release);
+        .store(pool_size.Height, Ordering::Release);
     let frame_pool = creation.frame_pool;
     let session = match frame_pool.CreateCaptureSession(&capture_item) {
         Ok(session) => session,
@@ -1767,4 +1846,153 @@ fn register_closed(item: &GraphicsCaptureItem, runtime: &Arc<WgcRuntime>) -> Res
     });
     item.Closed(&handler)
         .map_err(|error| format!("GraphicsCaptureItem.Closed subscribe failed: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::frame::{DuplicatedPictureOutcome, send_duplicated_picture};
+    use super::*;
+    use crate::capture::events::{CaptureEvents, EventGate};
+    use crate::capture::recovery::DEVICE_RECOVERY_ATTEMPTS_MAX;
+    use crate::video::lease::{D3d11Nv12Texture, FrameLease, FrameSink, SinkOutcome};
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_RENDER_TARGET, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::UI::WindowsAndMessaging::GetDesktopWindow;
+
+    const SIZE: u32 = 64;
+    const NO_SUCH_WINDOW: WgcTarget = WgcTarget::Window(-2);
+
+    struct Accepting;
+
+    impl FrameSink<D3d11Nv12Texture> for Accepting {
+        fn prepare_video(&self, _: &VideoPreparation) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn offer(&self, _: FrameLease<D3d11Nv12Texture>) -> SinkOutcome {
+            SinkOutcome::Accepted
+        }
+    }
+
+    struct Silent;
+
+    impl CaptureEvents for Silent {
+        fn on_capture_event(&self, _: CaptureEventKind, _: &str) {}
+    }
+
+    fn open_window() -> WgcTarget {
+        WgcTarget::Window(unsafe { GetDesktopWindow() }.0 as isize)
+    }
+
+    fn runtime(target: WgcTarget, window_identity: Option<WindowIdentity>) -> Arc<WgcRuntime> {
+        WgcRuntime::new(WgcRuntimeInitialization {
+            gate: Arc::new(EventGate::new(Arc::new(Silent))),
+            frame_sink: Arc::new(Accepting),
+            target,
+            window_identity,
+            start_condition: None,
+            options: WgcOptions::default(),
+            initial_width: SIZE,
+            initial_height: SIZE,
+            output_width: SIZE,
+            output_height: SIZE,
+            frame_rate: 60,
+            capture_format: WgcCaptureFormat::SdrBgra8,
+            gpu: WgcGpu::new(WgcDevice::software(), PixelFormat::Bgra),
+            target_frame_interval: Duration::from_millis(16),
+        })
+    }
+
+    fn picture(runtime: &WgcRuntime) -> ID3D11Texture2D {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: SIZE,
+            Height: SIZE,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        let mut texture = None;
+        let device = lock(&runtime.gpu).d3d_device();
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }.expect("a texture");
+        texture.expect("a texture")
+    }
+
+    fn attempts(runtime: &WgcRuntime) -> u32 {
+        runtime.device_recovery_snapshot().consecutive_attempts
+    }
+
+    /// What the frame worker does with the request.
+    fn take_rebuild_request(runtime: &WgcRuntime) -> bool {
+        runtime.gpu_rebuild_requested.swap(false, Ordering::AcqRel)
+    }
+
+    #[test]
+    fn a_duplicated_picture_does_not_end_a_recovery() {
+        let runtime = runtime(open_window(), None);
+        runtime.request_device_recovery("lost");
+        runtime
+            .device_rebuild_awaiting_frame
+            .store(true, Ordering::Release);
+        let sent = send_duplicated_picture(
+            &runtime,
+            &picture(&runtime),
+            1_000_000,
+            &mut MonotonicStamp::default(),
+        );
+        assert!(matches!(sent, DuplicatedPictureOutcome::Delivered));
+        assert_eq!(runtime.frame_count(), 1);
+        assert_eq!(attempts(&runtime), 1);
+        runtime.note_captured_frame_delivered();
+        assert_eq!(attempts(&runtime), 0);
+    }
+
+    #[test]
+    fn failed_rebuilds_are_retried_up_to_the_limit() {
+        let runtime = runtime(open_window(), None);
+        for attempt in 1..=DEVICE_RECOVERY_ATTEMPTS_MAX {
+            runtime.report_failed_rebuild("no session");
+            assert!(take_rebuild_request(&runtime));
+            assert_eq!(attempts(&runtime), attempt);
+            assert!(!runtime.stop_requested.load(Ordering::Acquire));
+        }
+        runtime.report_failed_rebuild("no session");
+        assert!(!take_rebuild_request(&runtime));
+        assert!(matches!(
+            runtime.take_terminal_outcome(),
+            WgcTerminalOutcome::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn a_failed_rebuild_of_a_closed_window_ends_the_share_as_closed() {
+        let runtime = runtime(NO_SUCH_WINDOW, None);
+        runtime.report_failed_rebuild("no session");
+        assert!(!take_rebuild_request(&runtime));
+        assert!(matches!(
+            runtime.take_terminal_outcome(),
+            WgcTerminalOutcome::Closed(_)
+        ));
+    }
+
+    #[test]
+    fn a_failed_rebuild_of_a_recreated_window_follows_it() {
+        let identity = WindowIdentity {
+            process_id: 1,
+            class_name: "game".to_owned(),
+        };
+        let runtime = runtime(NO_SUCH_WINDOW, Some(identity));
+        runtime.report_failed_rebuild("no session");
+        assert!(!take_rebuild_request(&runtime));
+        assert!(runtime.item_closed.load(Ordering::Acquire));
+        assert!(!runtime.stop_requested.load(Ordering::Acquire));
+    }
 }

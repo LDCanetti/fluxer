@@ -85,6 +85,17 @@ fn resolve_window(raw: u64) -> Result<ResolvedTarget, String> {
     })
 }
 
+/// True when that is unknown.
+pub(super) fn exists(target: WgcTarget) -> bool {
+    match target {
+        WgcTarget::Window(raw) => unsafe { IsWindow(Some(HWND(raw as *mut c_void))) }.as_bool(),
+        WgcTarget::Monitor(raw) => match enumerate_monitors() {
+            Ok(active) => active.iter().any(|monitor| monitor.0 as isize == raw),
+            Err(_) => true,
+        },
+    }
+}
+
 pub(super) fn window_minimized(raw: isize) -> bool {
     unsafe { IsIconic(HWND(raw as *mut c_void)) }.as_bool()
 }
