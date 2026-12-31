@@ -52,7 +52,7 @@ export const ScreenShareAdviceNagbar = observer(() => {
 				isMobile={isMobile}
 				message={
 					<Trans>
-						<strong>
+						<strong data-flx="voice.screen-share-advice-nagbar.strong">
 							Your PC can't keep up with {height}p at {frameRate} FPS.
 						</strong>{' '}
 						Try {suggestedHeight}p for a smoother stream.
