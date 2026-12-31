@@ -19,6 +19,7 @@ import {
 	isActiveRoomFluxerVoice,
 	isFluxerVoiceRoom,
 } from '@app/features/voice/engine/fluxer_voice/FluxerVoiceRoomRegistry';
+import {nativeCodecFor, unpublishForCodec} from '@app/features/voice/engine/livekit/LiveKitNativeScreenShare';
 import ScreenShareCodecNegotiation from '@app/features/voice/engine/ScreenShareCodecNegotiation';
 import {updateLocalParticipantFromRoom} from '@app/features/voice/engine/VoiceMediaEngineBridge';
 import {
@@ -484,7 +485,8 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 			this.adapter.transitionScreenShareLifecycleInternal({type: 'share.publicationReplace.set', inFlight: true});
 			const alternative = corrections < SCREEN_SHARE_PUBLISH_CODEC_CORRECTION_MAX ? violation.alternative : null;
 			try {
-				await participant.unpublishTrack(track, alternative === null);
+				const unpublish = () => participant.unpublishTrack(track, alternative === null);
+				await (alternative === null ? unpublish() : unpublishForCodec(unpublish, mediaStreamTrack, alternative));
 				if (alternative === null) {
 					throw new ScreenSharePublishCodecPolicyError(violation);
 				}
@@ -850,6 +852,10 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 			if (!cancelled) throw error;
 		} finally {
 			await this.adapter.applyPendingScreenShareRequestsInternal(room, participant);
+			// Someone who can't play AV1 may have come while the new source was starting.
+			if (getLocalScreenShareVideoPublications(participant)[0]?.options?.videoCodec === 'av1') {
+				await this.adapter.reconcileScreenShareCodecInternal(room);
+			}
 		}
 		return didReplace;
 	}
@@ -917,7 +923,12 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 			return false;
 		}
 		const mediaStreamTrack = screenShareTrack.mediaStreamTrack;
-		if (nativeFramesOf(mediaStreamTrack)) return false;
+		const native = nativeFramesOf(mediaStreamTrack);
+		if (native) {
+			// A running share never goes up to AV1.
+			codec = nativeCodecFor(codec, native.codec === 'av1');
+			if (codec === native.codec) return false;
+		}
 		if (mediaStreamTrack.readyState !== 'live') {
 			logger.warn('Screen share source track ended before codec republish', {codec});
 			return false;
@@ -942,7 +953,7 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 		this.adapter.cleanupActiveScreenShareEndListenerInternal();
 		let videoPublished = false;
 		try {
-			await participant.unpublishTrack(screenShareTrack, false);
+			await unpublishForCodec(() => participant.unpublishTrack(screenShareTrack, false), mediaStreamTrack, codec);
 			const requestedPublishOptions = await this.adapter.getEffectivePublishOptionsInternal(true, nextPublishOptions);
 			await participant.publishTrack(mediaStreamTrack, {
 				...requestedPublishOptions,

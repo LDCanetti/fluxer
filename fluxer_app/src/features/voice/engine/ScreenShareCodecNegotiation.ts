@@ -32,6 +32,7 @@ import {loadNativeHardwareEncoderCapabilities} from '@app/features/voice/utils/N
 import {
 	buildScreenShareCodecAdvertisements,
 	CODEC_PREFERENCE,
+	COMPATIBILITY_CODECS,
 	type CodecNegotiationSelection,
 	computeNegotiatedVideoCodec,
 	countUnknownScreenShareParticipants,
@@ -324,6 +325,17 @@ function parseMessage(payload: Uint8Array): FluxerCodecNegotiationMessage | null
 	} catch {
 		return null;
 	}
+}
+
+/** Whether a viewer sees nothing until the running share changes codec. H.264 shares keep the normal hold. */
+function isUnplayableForViewer(
+	published: VideoCodec | null,
+	viewers: ReadonlyArray<ReadonlyArray<FluxerCodecAdvertisement>>,
+	silentViewers: number,
+): boolean {
+	if (published === null || published === 'h264') return false;
+	if (silentViewers > 0 && !COMPATIBILITY_CODECS.has(published)) return true;
+	return viewers.some((codecs) => !getDecodeSet(codecs).has(published));
 }
 
 class ScreenShareCodecNegotiation {
@@ -625,6 +637,14 @@ class ScreenShareCodecNegotiation {
 		return await this.updateSelection(room, 'manual', this.bindingRevision);
 	}
 
+	/** Call when someone starts or stops watching. An H.264 share has nothing safer to change to. */
+	checkViewers(): void {
+		const publication = this.getLocalScreenSharePublication() as {options?: {videoCodec?: VideoCodec}} | null;
+		const published = publication?.options?.videoCodec;
+		if (this.room === null || published === undefined || published === 'h264') return;
+		void this.updateSelection(this.room, 'data', this.bindingRevision);
+	}
+
 	private async publishBoundLocalCapabilities(
 		room: Room,
 		reason: NegotiationReason,
@@ -707,6 +727,8 @@ class ScreenShareCodecNegotiation {
 		const {knownRemoteCodecs, unknownParticipants} = this.getRemoteCodecInputs(room);
 		this.scheduleGraceReevaluations(room, bindingRevision);
 		const previousCodec = this.selectedCodec;
+		const publishedCodec = this.observePublishedScreenShareCodec(room);
+		const unplayable = isUnplayableForViewer(publishedCodec, knownRemoteCodecs, unknownParticipants);
 		this.negotiationSnapshot = transitionScreenShareCodecNegotiationSnapshot(this.negotiationSnapshot, {
 			type: 'negotiation.evaluate',
 			localCodecs: this.localCodecs,
@@ -714,7 +736,7 @@ class ScreenShareCodecNegotiation {
 			unknownParticipants,
 			reason,
 			codecPreference: this.resolveCodecPreferenceOrder(),
-			publishedCodec: this.observePublishedScreenShareCodec(room),
+			publishedCodec: unplayable ? null : publishedCodec,
 		});
 		const selection = this.negotiationSnapshot.context.selection;
 		if (!selection) return null;
@@ -722,7 +744,11 @@ class ScreenShareCodecNegotiation {
 			this.selectedCodec = selection.codec;
 			return selection;
 		}
-		if (previousCodec !== null && Date.now() - this.lastCodecChangeAt < SCREEN_SHARE_CODEC_CHANGE_SUPPRESSION_MS) {
+		if (
+			!unplayable &&
+			previousCodec !== null &&
+			Date.now() - this.lastCodecChangeAt < SCREEN_SHARE_CODEC_CHANGE_SUPPRESSION_MS
+		) {
 			logger.debug('Suppressed a screen share codec change inside the change window', {
 				codec: selection.codec,
 				previousCodec,

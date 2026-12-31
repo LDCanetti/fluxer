@@ -10,9 +10,13 @@ import {
 } from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/NativeFrames.ts';
 import {previewTrackOf} from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/previewTracks.ts';
 import {
+	captureCodec,
 	LiveKitNativeScreenShares,
+	type NativeCapture,
 	type NativeCaptureConditions,
 	nativeCaptureBlocker,
+	nativeCodecFor,
+	unpublishForCodec,
 } from '../../../fluxer_app/src/features/voice/engine/livekit/LiveKitNativeScreenShare.ts';
 import {
 	createNativeScreenShare,
@@ -70,6 +74,7 @@ const CAPTURE = {
 	target: {fps: 60, bitrateBps: 13_000_000, maxWidth: 3440, maxHeight: 1440},
 	sourceSize: {width: 3440, height: 1440},
 };
+const AV1_CAPTURE = {...CAPTURE, target: {...CAPTURE.target, codec: 'av1' as const}};
 const STATS = {encoder: 'h264_nvenc', hardware: true, fps: 60, offeredFps: 60, encodeMs: 4, width: 3440, height: 1440};
 
 function harness() {
@@ -129,8 +134,8 @@ function harness() {
 	});
 	const capture = async (audio: unknown = false) =>
 		(await native.getDisplayMedia({video: true, audio} as never, original as never)) as unknown as FakeStream;
-	const start = async (mode: 'start' | 'switch' = 'start') => {
-		native.arm(CAPTURE, mode);
+	const start = async (mode: 'start' | 'switch' = 'start', asked: NativeCapture = CAPTURE) => {
+		native.arm(asked, mode);
 		const pending = capture();
 		await vi.advanceTimersByTimeAsync(0);
 		const ports = shares.at(-1);
@@ -180,6 +185,7 @@ describe('when native capture is used', () => {
 
 	it('is used only on Windows LiveKit calls with the setting on', () => {
 		expect(nativeCaptureBlocker(good)).toBeNull();
+		expect(nativeCaptureBlocker({...good, codecPreference: 'av1'})).toBeNull();
 		for (const change of [
 			{platform: 'linux'},
 			{platform: 'darwin'},
@@ -188,7 +194,9 @@ describe('when native capture is used', () => {
 			{available: false},
 			{sourceId: null},
 			{sourceId: 'portal:any:0'},
-			{codecPreference: 'av1'},
+			{codecPreference: 'h265'},
+			{codecPreference: 'vp9'},
+			{codecPreference: 'vp8'},
 			{encoderMode: 'software'},
 			{h264Allowed: false},
 			{audioFromChromium: true},
@@ -197,16 +205,136 @@ describe('when native capture is used', () => {
 		}
 	});
 
-	it('joins a running share only when that share is one plain H.264 stream', () => {
-		const published = {codec: 'h264', layers: 1, backupCodec: false};
+	it('joins a running share only when that share is one plain H.264 stream, or a native AV1 one', () => {
+		const published = {codec: 'h264', layers: 1, backupCodec: false, native: false};
 		expect(nativeCaptureBlocker({...good, published})).toBeNull();
 		expect(nativeCaptureBlocker({...good, published: {...published, codec: 'av1'}})).toEqual(expect.any(String));
+		expect(nativeCaptureBlocker({...good, published: {...published, codec: 'av1', native: true}})).toBeNull();
 		expect(nativeCaptureBlocker({...good, published: {...published, layers: 2}})).toEqual(expect.any(String));
 		expect(nativeCaptureBlocker({...good, published: {...published, backupCodec: true}})).toEqual(expect.any(String));
 	});
 });
 
+describe('the codec of a native share', () => {
+	it.each([
+		['av1', true, 'av1'],
+		['av1', false, 'h264'],
+		['h265', true, 'h264'],
+		['vp9', true, 'h264'],
+		[undefined, true, 'h264'],
+	] as const)('is AV1 only when that was negotiated and the card makes it (%s, %s)', (negotiated, hardware, codec) => {
+		expect(nativeCodecFor(negotiated, hardware)).toBe(codec);
+	});
+
+	it('stays the same when the source is switched, whatever is negotiated by then', () => {
+		const running = {layers: 1, backupCodec: false, native: true};
+		expect(captureCodec('av1', true, null)).toBe('av1');
+		expect(captureCodec('av1', true, {...running, codec: 'h264'})).toBe('h264');
+		expect(captureCodec('h264', false, {...running, codec: 'av1'})).toBe('av1');
+	});
+
+	it('changes only once the old sender is on its way out, without waiting for the server', async () => {
+		const {start} = harness();
+		const {track, control} = await start('start', AV1_CAPTURE);
+		let answer = () => {};
+		const steps: Array<unknown> = [];
+		const done = unpublishForCodec(
+			() => {
+				steps.push(nativeFramesOf(track as never)?.codec);
+				return new Promise<void>((resolve) => {
+					answer = resolve;
+				});
+			},
+			track as never,
+			'h264',
+		).then(() => steps.push('done'));
+		expect(steps).toEqual(['av1']);
+		expect(nativeFramesOf(track as never)?.codec).toBe('h264');
+		expect(control.sent).toEqual([{...CAPTURE.target, kind: 'retarget', codec: 'h264'}]);
+		answer();
+		await done;
+		expect(steps).toEqual(['av1', 'done']);
+	});
+
+	it('leaves a Chromium track alone', async () => {
+		const unpublish = vi.fn(async () => {});
+		await unpublishForCodec(unpublish, new FakeTrack() as never, 'vp9');
+		expect(unpublish).toHaveBeenCalledTimes(1);
+	});
+});
+
 describe('LiveKitNativeScreenShares', () => {
+	it('sends the AV1 share to the engine and publishes it as AV1', async () => {
+		const {start} = harness();
+		const {track, request} = await start('start', AV1_CAPTURE);
+		expect(request).toMatchObject({codec: 'av1'});
+		expect(nativePublishOptions(track as never, {videoCodec: 'h264'})).toMatchObject({videoCodec: 'av1'});
+	});
+
+	it('names the codec whenever it changes the size, rate or codec', async () => {
+		const {start} = harness();
+		const {control, track} = await start('start', AV1_CAPTURE);
+		const smaller = {fps: 30, bitrateBps: 6_000_000, maxWidth: 1920, maxHeight: 1080};
+		const share = nativeScreenShareOf(track as never);
+		share?.retarget({fps: 30, maxBitrate: 6_000_000, maxWidth: 1920, maxHeight: 1080});
+		expect(control.sent.at(-1)).toEqual({kind: 'retarget', ...smaller, codec: 'av1'});
+		nativeFramesOf(track as never)?.setCodec('h264');
+		expect(control.sent.at(-1)).toEqual({kind: 'retarget', ...smaller, codec: 'h264'});
+		share?.retarget({fps: 60, maxBitrate: 6_000_000, maxWidth: 1920, maxHeight: 1080});
+		expect(control.sent.at(-1)).toEqual({kind: 'retarget', ...smaller, fps: 60, codec: 'h264'});
+		expect(control.sent).toHaveLength(3);
+	});
+
+	it.each(['failed', 'died', 'silent', 'software', 'older desktop app'])(
+		'lets Chromium take over when the engine cannot make AV1 (%s)',
+		async (how) => {
+			const {native, capture, shares, restart, chromium} = harness();
+			native.arm(AV1_CAPTURE, 'start');
+			await capture();
+			const {control} = shares[0];
+			if (how === 'failed') control.receive({kind: 'failed', detail: 'no encoder'});
+			if (how === 'died') control.die();
+			if (how === 'software') {
+				control.receive({kind: 'started'});
+				control.receive({kind: 'stats', stats: {...STATS, encoder: 'libsvtav1', hardware: false}});
+			}
+			if (how === 'older desktop app') {
+				control.receive({kind: 'started'});
+				control.receive({kind: 'stats', stats: STATS});
+			}
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(restart).toHaveBeenCalledTimes(1);
+			native.arm(AV1_CAPTURE, 'switch');
+			expect(await capture()).toBe(chromium);
+		},
+	);
+
+	it('keeps an AV1 share while the engine makes AV1, and after a change to H.264', async () => {
+		const {start, restart} = harness();
+		const {control, track} = await start('start', AV1_CAPTURE);
+		control.receive({kind: 'stats', stats: {...STATS, encoder: 'av1_nvenc'}});
+		nativeFramesOf(track as never)?.setCodec('h264');
+		control.receive({kind: 'stats', stats: {...STATS, encoder: 'av1_nvenc'}});
+		control.receive({kind: 'stats', stats: STATS});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(restart).not.toHaveBeenCalled();
+	});
+
+	// The server's answer can settle on AV1 for a share that was asked for as H.264.
+	it.each([true, false])('follows the server to AV1, or leaves the share to Chromium (engine can: %s)', async (can) => {
+		const {start, restart} = harness();
+		const {control, track} = await start();
+		nativeFramesOf(track as never)?.setCodec('av1');
+		expect(control.sent.at(-1)).toMatchObject({kind: 'retarget', codec: 'av1'});
+		// These numbers can still be from before the change.
+		control.receive({kind: 'stats', stats: STATS});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(restart).not.toHaveBeenCalled();
+		control.receive({kind: 'stats', stats: can ? {...STATS, encoder: 'av1_nvenc'} : STATS});
+		await vi.advanceTimersByTimeAsync(0);
+		expect(restart).toHaveBeenCalledTimes(can ? 0 : 1);
+	});
+
 	it('starts, switches source and stops', async () => {
 		const {start, original, preview} = harness();
 		const first = await start();
@@ -409,11 +537,13 @@ describe('LiveKitNativeScreenShares', () => {
 		const {start} = harness();
 		const {control, track} = await start();
 		nativeScreenShareOf(track as never)?.retarget({fps: 30, maxBitrate: 6_000_000, maxWidth: 1920, maxHeight: 1080});
-		expect(control.sent).toEqual([{kind: 'retarget', fps: 30, bitrateBps: 6_000_000, maxWidth: 1920, maxHeight: 1080}]);
+		expect(control.sent).toEqual([
+			{kind: 'retarget', codec: 'h264', fps: 30, bitrateBps: 6_000_000, maxWidth: 1920, maxHeight: 1080},
+		]);
 		expect(nativeFramesOf(track as never)?.maxBitrateBps).toBe(6_000_000);
 	});
 
-	it('never changes codec', async () => {
+	it('is published in its own codec, whatever was asked for', async () => {
 		const {start} = harness();
 		const {track} = await start();
 		const wanted = {

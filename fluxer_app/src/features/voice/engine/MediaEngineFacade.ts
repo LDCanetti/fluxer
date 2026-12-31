@@ -3055,6 +3055,7 @@ class MediaEngineFacade extends Store {
 		if (!isLocalConnection && voiceEngineV2AppConnectionHostAdapter.connected && voiceState.channel_id) {
 			if (!areOrderedStringArraysEqual(previousViewerStreamKeys, incomingViewerStreamKeys)) {
 				this.playSpectatorSounds(previousViewerStreamKeys, incomingViewerStreamKeys);
+				ScreenShareCodecNegotiation.checkViewers();
 			}
 		}
 		if (!isLocalConnection && voiceState.connection_id) {

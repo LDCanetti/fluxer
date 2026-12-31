@@ -983,7 +983,9 @@ async function runConfiguredDisplayScreenShare(
 			}
 			const sourceSize = options?.sourceDimensions ?? null;
 			const audioFromChromium = Boolean(captureOptions.audio);
-			if (armNativeCapture({sourceId, sourceSize, target, audioFromChromium, mode})) publishOptions.videoCodec = 'h264';
+			const codec = publishOptions.videoCodec;
+			const nativeCodec = armNativeCapture({sourceId, sourceSize, target, audioFromChromium, mode, codec});
+			if (nativeCodec !== null) publishOptions.videoCodec = nativeCodec;
 			let operationSucceeded = false;
 			if (mode === 'switch' && !restartWaylandPortalForSwitch) {
 				operationSucceeded = await MediaEngine.replaceActiveDisplayScreenShare(

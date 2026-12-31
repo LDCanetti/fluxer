@@ -16,7 +16,12 @@ import type {
 	NativeScreenSnapshot,
 	NativeScreenStartErrorKind,
 } from '@fluxer/voice_client/room';
-import {NativeFrames, setNativeFrames} from '@pkgs/livekit-client/src/nativeFrames/NativeFrames';
+import {
+	type NativeCodec,
+	NativeFrames,
+	nativeFramesOf,
+	setNativeFrames,
+} from '@pkgs/livekit-client/src/nativeFrames/NativeFrames';
 import {setPreviewTrack} from '@pkgs/livekit-client/src/nativeFrames/previewTracks';
 
 const PORTS_TIMEOUT_MS = 5000;
@@ -26,6 +31,7 @@ const TAKEOVER_TRIES = 3;
 const TAKEOVER_RETRY_MS = 1000;
 const FAILED: NativeScreenStartErrorKind = 'failed';
 const SOURCE_PATTERN = /^(?:screen|window):/;
+const NATIVE_CODEC_PREFERENCES = ['auto', 'h264', 'av1'];
 
 export interface NativeCaptureConditions {
 	readonly platform: string | undefined;
@@ -42,6 +48,7 @@ export interface NativeCaptureConditions {
 		readonly codec: string | undefined;
 		readonly layers: number;
 		readonly backupCodec: boolean;
+		readonly native: boolean;
 	} | null;
 }
 
@@ -53,14 +60,46 @@ export function nativeCaptureBlocker(conditions: NativeCaptureConditions): strin
 	if (!conditions.enabled) return 'turned off in settings';
 	if (!conditions.available) return 'this desktop app has no native capture';
 	if (!conditions.sourceId || !SOURCE_PATTERN.test(conditions.sourceId)) return 'no screen or window chosen';
-	if (conditions.codecPreference !== 'auto' && conditions.codecPreference !== 'h264') return 'another codec is chosen';
+	if (!NATIVE_CODEC_PREFERENCES.includes(conditions.codecPreference)) return 'another codec is chosen';
 	if (conditions.encoderMode === 'software') return 'software encoding is chosen';
 	if (!conditions.h264Allowed) return 'H.264 is not allowed here';
 	if (conditions.audioFromChromium) return 'the audio comes from Chromium';
-	if (published !== null && (published.codec !== 'h264' || published.layers !== 1 || published.backupCodec)) {
-		return 'the running share is not a single H.264 stream';
+	if (published !== null) {
+		const joinable = published.codec === 'h264' || (published.codec === 'av1' && published.native);
+		if (!joinable || published.layers !== 1 || published.backupCodec) {
+			return 'the running share is not a single H.264 or native AV1 stream';
+		}
 	}
 	return null;
+}
+
+/** AV1 only when it was negotiated and this card encodes it; otherwise H.264. */
+export function nativeCodecFor(negotiated: string | undefined, av1Hardware: boolean): NativeCodec {
+	return negotiated === 'av1' && av1Hardware ? 'av1' : 'h264';
+}
+
+/** A switch keeps the running share's codec, because its sender can carry no other. */
+export function captureCodec(
+	negotiated: string | undefined,
+	av1Hardware: boolean,
+	published: NativeCaptureConditions['published'],
+): NativeCodec {
+	return published === null ? nativeCodecFor(negotiated, av1Hardware) : nativeCodecFor(published.codec, true);
+}
+
+/**
+ * Takes a share off the air to publish it again with another codec. A native share changes right after its old sender
+ * is removed, before the server confirms that: sooner would put the new codec's frames in the old track, and later
+ * would make viewers wait longer.
+ */
+export async function unpublishForCodec(
+	unpublish: () => Promise<unknown>,
+	track: MediaStreamTrack,
+	codec: string,
+): Promise<void> {
+	const unpublished = unpublish();
+	nativeFramesOf(track)?.setCodec(nativeCodecFor(codec, true));
+	await unpublished;
 }
 
 export interface NativeCapture {
@@ -203,6 +242,9 @@ class RunningShare {
 	private readonly frames: NativeFrames;
 	private readonly snapshots = new Map<number, (snapshot: NativeScreenSnapshot | null) => void>();
 	private nextSnapshot = 0;
+	private target: LocalScreenShareTarget;
+	/** The next numbers from the engine can still be about the old codec. */
+	private codecChanged = false;
 	private over = false;
 	/** The engine has its first picture. */
 	private live = false;
@@ -218,6 +260,8 @@ class RunningShare {
 		private readonly onLost: (reason: string) => void,
 	) {
 		const {target, sourceId, cursor} = capture;
+		const codec = target.codec ?? 'h264';
+		this.target = target;
 		const placeholder = deps.createPlaceholder();
 		const preview = deps.environment.createSurface();
 		this.frames = new NativeFrames({
@@ -225,7 +269,11 @@ class RunningShare {
 			placeholder: placeholder.writable,
 			...fitInside(capture.sourceSize, target),
 			maxBitrateBps: target.bitrateBps,
-			codec: 'h264',
+			codec,
+			onCodec: () => {
+				this.codecChanged = true;
+				this.sendTarget();
+			},
 		});
 		setNativeFrames(placeholder, this.frames);
 		setPreviewTrack(placeholder, preview.track);
@@ -237,7 +285,7 @@ class RunningShare {
 				maxBitrate: target.bitrateBps,
 				maxWidth: target.maxWidth,
 				maxHeight: target.maxHeight,
-				codecs: ['h264'],
+				codecs: [codec],
 			},
 			{
 				...deps.environment,
@@ -278,6 +326,11 @@ class RunningShare {
 				this.frames.report(message.stats);
 				// Encoding on the processor would cost the game more than Chromium does.
 				if (!message.stats.hardware) this.lose(`no hardware encoder, only ${message.stats.encoder}`);
+				// An older desktop app makes H.264 whatever it is asked for, and none of that would reach viewers.
+				else if (!this.codecChanged && this.frames.codec === 'av1' && !message.stats.encoder.includes('av1')) {
+					this.lose(`asked for AV1, got ${message.stats.encoder}`);
+				}
+				this.codecChanged = false;
 				break;
 			case 'snapshot':
 				this.snapshots.get(message.snapshot.id)?.(readSnapshot(message.snapshot));
@@ -298,7 +351,13 @@ class RunningShare {
 
 	private retarget({fps, maxBitrate, maxWidth, maxHeight}: NativeScreenShareRequest): void {
 		this.frames.maxBitrateBps = maxBitrate;
-		this.send({kind: 'retarget', fps, bitrateBps: maxBitrate, maxWidth, maxHeight});
+		this.target = {fps, bitrateBps: maxBitrate, maxWidth, maxHeight};
+		this.sendTarget();
+	}
+
+	/** Always names the codec: without one the engine goes back to H.264. */
+	private sendTarget(): void {
+		this.send({kind: 'retarget', ...this.target, codec: this.frames.codec});
 	}
 
 	private snapshot(): Promise<NativeScreenSnapshot | null> {

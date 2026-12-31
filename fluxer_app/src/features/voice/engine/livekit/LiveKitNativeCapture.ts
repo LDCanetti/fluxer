@@ -5,17 +5,21 @@ import {safeReaction} from '@app/features/platform/utils/SafeReaction';
 import {getElectronAPI} from '@app/features/ui/utils/NativeUtils';
 import {isActiveRoomFluxerVoice} from '@app/features/voice/engine/fluxer_voice/FluxerVoiceRoomRegistry';
 import {
+	captureCodec,
 	LiveKitNativeScreenShares,
 	type NativeCaptureConditions,
 	nativeCaptureBlocker,
 } from '@app/features/voice/engine/livekit/LiveKitNativeScreenShare';
 import MediaEngine from '@app/features/voice/engine/MediaEngineFacade';
 import VoiceSettings from '@app/features/voice/state/VoiceSettings';
-import {resolveVideoPublishCodecPolicy} from '@app/features/voice/utils/CodecCapabilityDetector';
+import {
+	getCodecCapabilityReport,
+	resolveVideoPublishCodecPolicy,
+} from '@app/features/voice/utils/CodecCapabilityDetector';
 import type {ScreenShareTarget} from '@app/features/voice/utils/ScreenShareOptions';
 import Window from '@app/features/window/state/Window';
 import {createNativeScreenShare, windowShownNativeScreenEnvironment} from '@fluxer/voice_client/room';
-import {setSharedWorker} from '@pkgs/livekit-client/src/nativeFrames/NativeFrames';
+import {type NativeCodec, nativeFramesOf, setSharedWorker} from '@pkgs/livekit-client/src/nativeFrames/NativeFrames';
 import {type LocalVideoTrack, Track} from 'livekit-client';
 
 const logger = new Logger('LiveKitNativeCapture');
@@ -72,12 +76,13 @@ export function installNativeCapture(restartWithChromium: (stillNeeded: () => bo
 
 function publishedShare(): NativeCaptureConditions['published'] {
 	const publication = MediaEngine.room?.localParticipant?.getTrackPublication(Track.Source.ScreenShare);
-	const sender = (publication?.videoTrack as LocalVideoTrack | undefined)?.sender;
+	const track = publication?.videoTrack as LocalVideoTrack | undefined;
 	const options = (publication as {options?: {videoCodec?: string; backupCodec?: unknown}} | undefined)?.options;
 	return {
 		codec: options?.videoCodec,
-		layers: sender?.getParameters().encodings?.length ?? 0,
+		layers: track?.sender?.getParameters().encodings?.length ?? 0,
 		backupCodec: Boolean(options?.backupCodec),
+		native: track !== undefined && nativeFramesOf(track.mediaStreamTrack) !== undefined,
 	};
 }
 
@@ -89,14 +94,16 @@ export interface NativeCaptureOptions {
 	readonly mode: 'start' | 'switch';
 }
 
-/** Returns whether the next capture will be native. It then has to be published as H.264. */
+/** The codec the next capture must be published with, or null when Chromium captures. */
 export function armNativeCapture({
 	sourceId,
 	sourceSize,
 	target,
 	audioFromChromium,
 	mode,
-}: NativeCaptureOptions): boolean {
+	codec: negotiated,
+}: NativeCaptureOptions & {codec: string | undefined}): NativeCodec | null {
+	const published = mode === 'switch' ? publishedShare() : null;
 	const blocker = nativeCaptureBlocker({
 		platform: getElectronAPI()?.platform,
 		fluxerVoiceRoom: isActiveRoomFluxerVoice(),
@@ -107,18 +114,21 @@ export function armNativeCapture({
 		encoderMode: VoiceSettings.getScreenShareEncoderMode(),
 		h264Allowed: resolveVideoPublishCodecPolicy('h264').primary === 'h264',
 		audioFromChromium,
-		published: mode === 'switch' ? publishedShare() : null,
+		published,
 	});
 	if (blocker !== null || shares === null || !sourceId) {
 		logger.debug('Sharing through Chromium', {reason: blocker});
-		return false;
+		return null;
 	}
-	return shares.arm(
+	const av1Hardware = getCodecCapabilityReport().av1.hardwareAccelerated === 'hardware';
+	const codec = captureCodec(negotiated, av1Hardware, published);
+	const armed = shares.arm(
 		{
 			sourceId,
 			sourceSize,
 			cursor: 'auto',
 			target: {
+				codec,
 				fps: target.frameRate,
 				bitrateBps: Math.round(target.maxBitrate),
 				maxWidth: target.width,
@@ -127,6 +137,7 @@ export function armNativeCapture({
 		},
 		mode,
 	);
+	return armed ? codec : null;
 }
 
 export function disarmNativeCapture(): void {

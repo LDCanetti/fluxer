@@ -500,6 +500,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 		const track = publication?.videoTrack as LocalVideoTrack | undefined;
 		if (!track || !this.isScreenShareTrackPublishedInternal(participant, track)) return;
 		const published = (publication as {options?: TrackPublishOptions} | undefined)?.options?.videoCodec;
+		ScreenShareCodecNegotiation.checkViewers();
 		const selected = ScreenShareCodecNegotiation.getSelectedCodec();
 		if (!published || !selected || published === selected) return;
 		const pair = `${published}|${selected}`;
