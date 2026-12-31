@@ -43,7 +43,7 @@ pub(super) struct SecondSource {
     seen_arrivals: u64,
     probed_us: u64,
     backlog_counted: bool,
-    last_open_failure: Option<String>,
+    failures: FailureLog,
 }
 
 impl SecondSource {
@@ -56,7 +56,7 @@ impl SecondSource {
             seen_arrivals: runtime.frame_arrival_sequence.load(Ordering::Acquire),
             probed_us: 0,
             backlog_counted: false,
-            last_open_failure: None,
+            failures: FailureLog::default(),
         }
     }
 
@@ -134,18 +134,11 @@ impl SecondSource {
                     delivered: false,
                 });
                 self.backlog_counted = false;
-                self.last_open_failure = None;
-                log(
-                    "reading the display directly, a fullscreen exclusive app stalled Windows Graphics Capture",
-                );
             }
             Err(error) => {
                 self.switch.failed(self.now_us());
-                // Retries go on for as long as the app holds the display, so each reason is logged once.
-                if self.last_open_failure.as_ref() != Some(&error) {
-                    log(&format!("could not read the display directly: {error}"));
-                    self.last_open_failure = Some(error);
-                }
+                self.failures
+                    .report(format!("could not read the display directly: {error}"));
                 recover_removed_device(runtime);
             }
         }
@@ -160,7 +153,8 @@ impl SecondSource {
             } else {
                 self.switch.failed(now_us);
             }
-            log(&format!("stopped reading the display directly: {reason}"));
+            self.failures
+                .report(format!("stopped reading the display directly: {reason}"));
         }
     }
 
@@ -230,6 +224,13 @@ impl SecondSource {
         let timestamp_us = picture.timestamp_us.saturating_add(waited_us);
         match send_duplicated_picture(runtime, &picture.texture, timestamp_us, stamp) {
             DuplicatedPictureOutcome::Delivered => {
+                // Logged here and not on opening, as an open duplication may still fail to read.
+                if !reader.delivered {
+                    log(
+                        "reading the display directly, a fullscreen exclusive app stalled Windows Graphics Capture",
+                    );
+                    self.failures.delivered();
+                }
                 reader.delivered = true;
                 reader.waiting.sent();
             }
@@ -250,6 +251,29 @@ fn recover_removed_device(runtime: &WgcRuntime) {
 
 fn log(message: &str) {
     eprintln!("fluxer-voice: screen share: {message}");
+}
+
+/// Retries go on for as long as the app holds the display, so a repeated failure is logged once.
+#[derive(Default)]
+struct FailureLog {
+    last: Option<String>,
+}
+
+impl FailureLog {
+    fn report(&mut self, message: String) {
+        if self.is_new(&message) {
+            log(&message);
+            self.last = Some(message);
+        }
+    }
+
+    fn is_new(&self, message: &str) -> bool {
+        self.last.as_deref() != Some(message)
+    }
+
+    fn delivered(&mut self) {
+        self.last = None;
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -440,6 +464,19 @@ mod tests {
                 assert_eq!(notice.update(true, None, false), ENTERED);
             }
         }
+    }
+
+    #[test]
+    fn a_repeated_failure_is_logged_once() {
+        let mut failures = FailureLog::default();
+        assert!(failures.is_new("lost"));
+        failures.report("lost".to_owned());
+        assert!(!failures.is_new("lost"));
+        assert!(failures.is_new("refused"));
+        failures.report("refused".to_owned());
+        assert!(!failures.is_new("refused"));
+        failures.delivered();
+        assert!(failures.is_new("refused"));
     }
 
     #[test]
