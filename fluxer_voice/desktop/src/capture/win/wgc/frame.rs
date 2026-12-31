@@ -231,6 +231,8 @@ fn process_worker_frame(
             }
             if let Some(failure) = preceding_failure {
                 record_frame_failure(runtime, failure.failure, failure.recovery_required);
+            } else if matches!(refusal, Refusal::OutputBackpressure) {
+                runtime.reset_frame_failures();
             }
             return;
         };

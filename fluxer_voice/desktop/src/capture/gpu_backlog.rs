@@ -104,8 +104,9 @@ pub enum Refusal {
 }
 
 impl Refusal {
+    /// Only pacing may drop a frame, as another one was sent just before it.
     fn must_deliver(self) -> bool {
-        matches!(self, Self::Backlog)
+        !matches!(self, Self::Pacing)
     }
 }
 
@@ -186,6 +187,7 @@ impl<F> KeptFrame<F> {
         }
         idle.min(match self.refusal {
             Refusal::Backlog => BACKLOG_RETRY_AFTER,
+            // Asking the output again repeats a copy.
             Refusal::Pacing | Refusal::OutputBackpressure => Self::RETRY_AFTER,
         })
     }
@@ -309,6 +311,52 @@ mod tests {
         let retry = kept.next(None, || true);
         assert_eq!(retry.process, Some("newer"));
         assert!(retry.must_deliver);
+    }
+
+    #[test]
+    fn a_frame_refused_for_output_backpressure_is_kept_and_retried() {
+        let mut kept = KeptFrame::new();
+        let first = kept.next(Some("last picture"), || true);
+        assert!(!first.must_deliver);
+        for _ in 0..3 {
+            assert_eq!(
+                kept.refused("last picture", Refusal::OutputBackpressure, false),
+                None
+            );
+            assert_eq!(
+                kept.wait(Duration::from_millis(250)),
+                Duration::from_millis(20)
+            );
+            let retry = kept.next(None, || true);
+            assert_eq!(retry.process, Some("last picture"));
+            assert!(retry.must_deliver);
+        }
+        assert_eq!(kept.next(None, || true), NextFrame::default());
+    }
+
+    #[test]
+    fn a_frame_kept_for_backpressure_gives_its_buffer_back() {
+        let mut kept = KeptFrame::new();
+        assert_eq!(
+            kept.refused("older", Refusal::OutputBackpressure, false),
+            None
+        );
+        let next = kept.next(Some("newer"), || true);
+        assert_eq!(next.superseded, Some("older"));
+        assert!(next.must_deliver);
+        assert_eq!(
+            kept.refused("newer", Refusal::OutputBackpressure, true),
+            None
+        );
+        assert_eq!(kept.clear(), Some("newer"));
+        assert_eq!(kept.clear(), None);
+    }
+
+    #[test]
+    fn a_plainly_paced_out_frame_is_dropped() {
+        let mut kept = KeptFrame::new();
+        assert_eq!(kept.refused("extra", Refusal::Pacing, false), Some("extra"));
+        assert_eq!(kept.next(None, || true), NextFrame::default());
     }
 
     #[test]
