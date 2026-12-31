@@ -9,22 +9,35 @@ const KEEP_ALIVE_MS = 100;
 const PAUSE_AFTER_MS = 500;
 const KEY_FRAME_RETRY_MS = 1000;
 
+export type NativeCodec = 'h264' | 'av1';
+
 export type ToEngine = {kind: 'keyFrame'} | {kind: 'paused'; paused: boolean} | {kind: 'target'; bitrateBps: number};
 
 export interface FromEngine {
 	kind: 'frame';
 	data: Uint8Array;
 	key: boolean;
+	/** H.264 when missing. */
+	codec?: NativeCodec;
+}
+
+interface HeldPlaceholder {
+	readonly frame: RTCEncodedVideoFrame;
+	readonly settle: (filled: boolean) => void;
 }
 
 /**
  * Puts finished video from the native capture engine into a LiveKit track. The track itself encodes a tiny
  * placeholder, and each encoded placeholder frame leaves with an engine frame's data in place of its own.
+ *
+ * AV1 viewers count the placeholder's frames, and lose the picture when one is missing or when a key frame isn't one.
+ * So an AV1 placeholder waits for its engine frame, where an H.264 one is dropped.
  */
 export class NativeFrameSwap {
 	private readonly waiting: Array<FromEngine> = [];
 	private readonly writer: WritableStreamDefaultWriter<VideoFrame>;
 	private readonly keepAlive: ReturnType<typeof setInterval>;
+	private held: HeldPlaceholder | undefined;
 	private extra: ReturnType<typeof setTimeout> | undefined;
 	private needsKey = true;
 	private keyAskedAt: number | undefined;
@@ -37,6 +50,7 @@ export class NativeFrameSwap {
 	constructor(
 		private readonly port: MessagePort,
 		placeholder: WritableStream<VideoFrame>,
+		private codec: NativeCodec = 'h264',
 	) {
 		this.writer = placeholder.getWriter();
 		this.writer.closed.catch(() => {});
@@ -47,6 +61,21 @@ export class NativeFrameSwap {
 	/** The next frame goes to a different sender, so its viewers need a key frame first. */
 	restart(): void {
 		this.live = false;
+		this.release();
+	}
+
+	/** The waiting placeholder's sender no longer carries this video. */
+	release(): void {
+		this.settleHeld(false);
+	}
+
+	setCodec(codec: NativeCodec): void {
+		if (this.closed || codec === this.codec) return;
+		this.codec = codec;
+		this.release();
+		// A key frame asked for earlier would still be one of the old codec.
+		this.keyAskedAt = undefined;
+		this.startOver();
 	}
 
 	setTarget(bitrateBps: number): void {
@@ -59,41 +88,64 @@ export class NativeFrameSwap {
 		clearInterval(this.keepAlive);
 		clearTimeout(this.extra);
 		this.waiting.length = 0;
+		this.release();
 		this.port.onmessage = null;
 		this.port.close();
 		this.writer.close().catch(() => {});
 	}
 
-	/** Returns false when there is nothing to send in place of this frame. */
-	fill(placeholder: RTCEncodedVideoFrame): boolean {
+	/** Gives false when there is nothing to send in place of this frame. For AV1 the answer may have to wait. */
+	fill(placeholder: RTCEncodedVideoFrame): boolean | Promise<boolean> {
 		if (this.closed) return false;
 		this.lastSentAt = performance.now();
 		if (!this.live || this.paused) {
 			this.resume();
 		} else if (placeholder.type === 'key') {
 			// Chromium makes a key frame when a viewer asked for one.
-			this.askForKeyFrame();
+			if (this.codec === 'av1') this.startOver();
+			else this.askForKeyFrame();
 		}
 		const next = this.waiting.shift();
-		if (next === undefined) return false;
+		if (next === undefined) return this.codec === 'av1' && this.hold(placeholder);
 		placeholder.data = exactBuffer(next.data);
 		return true;
 	}
 
+	private hold(frame: RTCEncodedVideoFrame): Promise<boolean> {
+		this.release();
+		return new Promise((settle) => {
+			this.held = {frame, settle};
+		});
+	}
+
+	private settleHeld(filled: boolean): void {
+		const {held} = this;
+		if (held === undefined) return;
+		this.held = undefined;
+		// The wait itself must not count as time without viewers.
+		this.lastSentAt = performance.now();
+		held.settle(filled);
+	}
+
 	private resume(): void {
 		this.live = true;
-		this.waiting.length = 0;
-		this.needsKey = true;
 		this.keyAskedAt = undefined;
 		if (this.paused) {
 			this.paused = false;
 			this.tell({kind: 'paused', paused: false});
 		}
+		this.startOver();
+	}
+
+	/** Nothing leaves before the engine's next key frame. */
+	private startOver(): void {
+		this.waiting.length = 0;
+		this.needsKey = true;
 		this.askForKeyFrame();
 	}
 
 	private onEngineFrame(frame: FromEngine): void {
-		if (this.closed || !this.live || this.paused) return;
+		if (this.closed || !this.live || this.paused || (frame.codec ?? 'h264') !== this.codec) return;
 		if (frame.key) {
 			this.waiting.length = 0;
 			this.needsKey = false;
@@ -102,12 +154,15 @@ export class NativeFrameSwap {
 			this.askForKeyFrame();
 			return;
 		} else if (this.waiting.length >= FRAMES_WAITING_MAX) {
-			this.waiting.length = 0;
-			this.needsKey = true;
-			this.askForKeyFrame();
+			this.startOver();
 			return;
 		}
-		this.waiting.push(frame);
+		if (this.held === undefined) {
+			this.waiting.push(frame);
+		} else {
+			this.held.frame.data = exactBuffer(frame.data);
+			this.settleHeld(true);
+		}
 		this.writePlaceholder();
 		this.scheduleExtra();
 	}
@@ -125,6 +180,7 @@ export class NativeFrameSwap {
 
 	/** Chromium encodes nothing while nobody watches, so a placeholder that comes out is how a viewer is noticed. */
 	private onKeepAlive(): void {
+		if (this.held !== undefined) return;
 		const now = performance.now();
 		if (now - this.lastPlaceholderAt >= KEEP_ALIVE_MS) this.writePlaceholder();
 		if (!this.paused && now - this.lastSentAt >= PAUSE_AFTER_MS) {

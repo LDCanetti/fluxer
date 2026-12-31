@@ -225,6 +225,7 @@ class RunningShare {
 			placeholder: placeholder.writable,
 			...fitInside(capture.sourceSize, target),
 			maxBitrateBps: target.bitrateBps,
+			codec: 'h264',
 		});
 		setNativeFrames(placeholder, this.frames);
 		setPreviewTrack(placeholder, preview.track);

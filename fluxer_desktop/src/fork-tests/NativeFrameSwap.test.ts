@@ -8,16 +8,22 @@ import {
 	FrameCryptor,
 } from '../../../fluxer_app/pkgs/livekit-client/src/e2ee/worker/FrameCryptor.ts';
 import {ParticipantKeyHandler} from '../../../fluxer_app/pkgs/livekit-client/src/e2ee/worker/ParticipantKeyHandler.ts';
-import {placeholderShade} from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/NativeFrameSwap.ts';
+import {
+	NativeFrameSwap,
+	placeholderShade,
+} from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/NativeFrameSwap.ts';
 import {
 	encryptedFeed,
+	type NativeCodec,
 	NativeFrames,
+	nativePublishOptions,
 	nativeSize,
 	prepareSender,
 	replaceSenderTrack,
 	sendBitrate,
 	setNativeFrames,
 	setSharedWorker,
+	settleNativeCodec,
 } from '../../../fluxer_app/pkgs/livekit-client/src/nativeFrames/NativeFrames.ts';
 import {
 	handleNativeFramesMessage,
@@ -42,8 +48,8 @@ class FakePort {
 		this.closed = true;
 	}
 
-	frame(name: string, key = false): void {
-		this.onmessage?.({data: {kind: 'frame', data: new TextEncoder().encode(name), key}});
+	frame(name: string, key = false, codec?: NativeCodec): void {
+		this.onmessage?.({data: {kind: 'frame', data: new TextEncoder().encode(name), key, codec}});
 	}
 
 	count(kind: string): number {
@@ -66,7 +72,7 @@ vi.stubGlobal(
 let lastId = 0;
 const post = (kind: string, data: unknown) => expect(handleNativeFramesMessage({kind, data})).toBe(true);
 
-function harness() {
+function harness(codec?: NativeCodec) {
 	const port = new FakePort();
 	const written: Array<unknown> = [];
 	const placeholder = new WritableStream<unknown>({
@@ -75,7 +81,7 @@ function harness() {
 		},
 	});
 	const swap = `swap-${++lastId}`;
-	post('nativeFrames', {id: swap, port, placeholder});
+	post('nativeFrames', {id: swap, port, placeholder, codec});
 	return {port, written, swap};
 }
 
@@ -339,6 +345,170 @@ describe('NativeFrameSwap', () => {
 	});
 });
 
+describe('NativeFrameSwap with AV1', () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	/** A share that viewers already see, with nothing waiting on either side. */
+	async function running() {
+		const {port, written, swap} = harness('av1');
+		const viewers = sender(swap);
+		await viewers.placeholder('key');
+		port.frame('a', true, 'av1');
+		await vi.advanceTimersByTimeAsync(0);
+		expect(viewers.out).toEqual(['a']);
+		return {port, written, swap, ...viewers};
+	}
+
+	it('holds a key placeholder until the engine has a new key frame', async () => {
+		const {port, out, placeholder} = await running();
+		port.frame('old 1', false, 'av1');
+		port.frame('old 2', false, 'av1');
+		const before = port.count('keyFrame');
+		await placeholder('key');
+		expect(port.count('keyFrame')).toBe(before + 1);
+		port.frame('old 3', false, 'av1');
+		await vi.advanceTimersByTimeAsync(0);
+		expect(out).toEqual(['a']);
+		port.frame('b', true, 'av1');
+		await vi.advanceTimersByTimeAsync(0);
+		expect(out).toEqual(['a', 'b']);
+		port.frame('c', false, 'av1');
+		await placeholder();
+		expect(out).toEqual(['a', 'b', 'c']);
+	});
+
+	it('asks again when the key frame for a waiting placeholder never comes', async () => {
+		const {port, placeholder} = await running();
+		await placeholder('key');
+		const before = port.count('keyFrame');
+		await vi.advanceTimersByTimeAsync(1000);
+		port.frame('b', false, 'av1');
+		expect(port.count('keyFrame')).toBe(before + 1);
+	});
+
+	it('never drops a placeholder: it leaves with the next engine frame, in order', async () => {
+		const {port, out, placeholder} = await running();
+		await placeholder();
+		await placeholder();
+		expect(out).toEqual(['a']);
+		port.frame('b', false, 'av1');
+		port.frame('c', false, 'av1');
+		port.frame('d', false, 'av1');
+		await placeholder();
+		expect(out).toEqual(['a', 'b', 'c', 'd']);
+	});
+
+	it('writes no keep-alive while a placeholder waits, and does not call that paused', async () => {
+		const {port, written, out, placeholder} = await running();
+		await placeholder();
+		const before = written.length;
+		await vi.advanceTimersByTimeAsync(3000);
+		expect(written).toHaveLength(before);
+		expect(port.count('paused')).toBe(0);
+		port.frame('b', false, 'av1');
+		await vi.advanceTimersByTimeAsync(400);
+		expect(out).toEqual(['a', 'b']);
+		expect(port.count('paused')).toBe(0);
+		await vi.advanceTimersByTimeAsync(300);
+		expect(port.sent.at(-1)).toEqual({kind: 'paused', paused: true});
+	});
+
+	it('takes only frames of its own codec, and starts a new codec with a key frame', async () => {
+		const {port, swap, out, placeholder} = await running();
+		port.frame('early', true, 'h264');
+		port.frame('unmarked', true);
+		port.frame('stale', false, 'av1');
+		const before = port.count('keyFrame');
+		post('nativeFramesCodec', {id: swap, codec: 'h264'});
+		expect(port.count('keyFrame')).toBe(before + 1);
+		port.frame('late', true, 'av1');
+		port.frame('delta', false, 'h264');
+		await placeholder();
+		expect(out).toEqual(['a']);
+		port.frame('b', true, 'h264');
+		port.frame('c');
+		await placeholder();
+		await placeholder();
+		expect(out).toEqual(['a', 'b', 'c']);
+	});
+
+	it('asks for a key frame of the new codec even when one of the old codec is on its way', async () => {
+		const {port, swap, placeholder} = await running();
+		await placeholder('key');
+		const before = port.count('keyFrame');
+		post('nativeFramesCodec', {id: swap, codec: 'h264'});
+		expect(port.count('keyFrame')).toBe(before + 1);
+	});
+
+	it.each<[string, (swap: string, feed: string) => void]>([
+		['the share closes', (swap) => post('closeNativeFrames', {id: swap})],
+		['a new sender takes the share over', (swap) => sender(swap)],
+		['the sender goes back to its own video', (_swap, feed) => post('routeNativeFrames', {feed})],
+		['the codec changes', (swap) => post('nativeFramesCodec', {id: swap, codec: 'h264'})],
+	])('lets a waiting placeholder go, unseen, when %s', async (_name, happen) => {
+		const {swap, feed, out, placeholder} = await running();
+		await placeholder();
+		happen(swap, feed);
+		// The stream moves on: a video frame behind the waiting one still arrives.
+		post('routeNativeFrames', {feed});
+		await placeholder('key', 'own video');
+		expect(out).toEqual(['a', 'own video']);
+	});
+
+	it('answers a released placeholder with false', async () => {
+		const port = new FakePort();
+		const swap = new NativeFrameSwap(port as never, new WritableStream(), 'av1');
+		for (const release of [() => swap.restart(), () => swap.release(), () => swap.close()]) {
+			const filled = swap.fill({type: 'delta', data: new ArrayBuffer(1)} as never);
+			expect(filled).toBeInstanceOf(Promise);
+			release();
+			expect(await filled).toBe(false);
+		}
+		expect(swap.fill({type: 'key', data: new ArrayBuffer(1)} as never)).toBe(false);
+	});
+
+	it("keeps the new sender's placeholder when the older sender's is let go", async () => {
+		const {port, swap, placeholder, feed, out} = await running();
+		await placeholder();
+		const second = sender(swap);
+		await second.placeholder('key');
+		await placeholder();
+		post('routeNativeFrames', {feed});
+		port.frame('b', true, 'av1');
+		await vi.advanceTimersByTimeAsync(0);
+		expect(out).toEqual(['a']);
+		expect(second.out).toEqual(['b']);
+	});
+
+	it('carries a waiting placeholder over to another share on the same sender', async () => {
+		const {swap, feed, out, placeholder} = await running();
+		const next = harness('av1');
+		await placeholder();
+		post('routeNativeFrames', {feed, id: next.swap});
+		post('closeNativeFrames', {id: swap});
+		await vi.advanceTimersByTimeAsync(0);
+		next.port.frame('b', true, 'av1');
+		await vi.advanceTimersByTimeAsync(0);
+		expect(out).toEqual(['a', 'b']);
+	});
+
+	it('answers at once for H.264', () => {
+		const port = new FakePort();
+		const swap = new NativeFrameSwap(port as never, new WritableStream());
+		const placeholder = (type: string) => ({type, data: new ArrayBuffer(1)}) as never;
+		expect(swap.fill(placeholder('key'))).toBe(false);
+		port.frame('a', true, 'h264');
+		expect(swap.fill(placeholder('delta'))).toBe(true);
+		expect(swap.fill(placeholder('delta'))).toBe(false);
+		swap.close();
+	});
+});
+
 describe('placeholder picture', () => {
 	it('changes a little every time, so Chromium neither skips it nor sees a new scene', () => {
 		for (let i = 0; i < 1000; i++) {
@@ -416,8 +586,80 @@ describe('encryption', () => {
 	});
 });
 
+describe('encryption with AV1', () => {
+	it("a key frame and a delta decrypt to the engine's bytes", async () => {
+		const {port, swap} = harness('av1');
+		const makeCryptor = async (identity: string) => {
+			const keys = new ParticipantKeyHandler(identity, {...KEY_PROVIDER_DEFAULTS, sharedKey: true});
+			await keys.setKey(await createKeyMaterialFromString('a shared key for the test'));
+			encryptionEnabledMap.set(identity, true);
+			return new FrameCryptor({participantIdentity: identity, keys, keyProviderOptions: KEY_PROVIDER_DEFAULTS});
+		};
+		const sending = await makeCryptor('av1 sender');
+		const receiving = await makeCryptor('av1 viewer');
+		const payload = (seed: number) => Array.from({length: 300}, (_, i) => (i * seed) % 251);
+		// Each unit is a header, its size (300 takes two bytes) and its content.
+		const frameUnit = (seed: number) => [0x32, 0xac, 0x02, ...payload(seed)];
+		const key = Uint8Array.from([0x0a, 0x04, 0x00, 0x00, 0x00, 0x2a, ...frameUnit(7)]);
+		const delta = Uint8Array.from(frameUnit(11));
+
+		let push: ReadableStreamDefaultController<unknown> | undefined;
+		const encoded = new ReadableStream({
+			start(controller) {
+				push = controller;
+			},
+		});
+		const network = new TransformStream();
+		const wire: Array<Uint8Array> = [];
+		const seen: Array<Uint8Array> = [];
+		post('routeNativeFrames', {feed: 'encrypted av1', id: swap});
+		sending.setupTransform(
+			'encode',
+			withNativeFrames(encoded as never, 'encrypted av1') as never,
+			network.writable,
+			'share',
+			'av1',
+		);
+		const tapped = network.readable.pipeThrough(
+			new TransformStream({
+				transform(frame: {data: ArrayBuffer}, controller) {
+					wire.push(new Uint8Array(frame.data.slice(0)));
+					controller.enqueue(frame);
+				},
+			}),
+		);
+		receiving.setupTransform(
+			'decode',
+			tapped,
+			new WritableStream({
+				write(frame: {data: ArrayBuffer}) {
+					seen.push(new Uint8Array(frame.data));
+				},
+			}),
+			'share',
+			'av1',
+		);
+		const frame = (type: string, timestamp: number) => ({
+			type,
+			timestamp,
+			data: new Uint8Array(40).buffer,
+			getMetadata: () => ({synchronizationSource: 1, payloadType: 45}),
+		});
+		push?.enqueue(frame('key', 1000));
+		await vi.waitFor(() => expect(port.count('keyFrame')).toBeGreaterThan(0));
+		port.onmessage?.({data: {kind: 'frame', data: key, key: true, codec: 'av1'}});
+		port.onmessage?.({data: {kind: 'frame', data: delta, key: false, codec: 'av1'}});
+		push?.enqueue(frame('delta', 2000));
+		await vi.waitFor(() => expect(seen).toHaveLength(2));
+		expect(seen.map((data) => Buffer.from(data))).toEqual([Buffer.from(key), Buffer.from(delta)]);
+		expect(Buffer.from(wire[0]).includes(Buffer.from(key.slice(100, 200)))).toBe(false);
+		expect(Buffer.from(wire[1]).includes(Buffer.from(delta.slice(100, 200)))).toBe(false);
+		post('closeNativeFrames', {id: swap});
+	});
+});
+
 describe('publishing', () => {
-	const make = () => {
+	const make = (codec: NativeCodec = 'h264', onCodec?: (codec: NativeCodec) => void) => {
 		const port = new FakePort();
 		const placeholder = new WritableStream();
 		const worker = {
@@ -437,8 +679,18 @@ describe('publishing', () => {
 			width: 3440,
 			height: 1440,
 			maxBitrateBps: 13_000_000,
+			codec,
+			onCodec,
 		});
 		return {frames, worker, port, placeholder};
+	};
+
+	const encryptedFeedFor = (frames: NativeFrames, worker: unknown) => {
+		const track = {};
+		setNativeFrames(track as never, frames);
+		const rtpSender = makeSender();
+		encryptedFeed(rtpSender as never, worker as never);
+		prepareSender(rtpSender as never, track as never, true);
 	};
 
 	const makeSender = () => ({
@@ -460,6 +712,61 @@ describe('publishing', () => {
 		expect(nativeSize(track as never)).toBeUndefined();
 		setNativeFrames(track as never, frames);
 		expect(nativeSize(track as never)).toEqual({width: 3440, height: 1440});
+		frames.close();
+	});
+
+	it.each<NativeCodec>(['h264', 'av1'])('publishes a %s share as one layer', (codec) => {
+		const {frames} = make(codec);
+		const track = {};
+		setNativeFrames(track as never, frames);
+		const asked = {videoCodec: 'vp9', simulcast: true, backupCodec: true, scalabilityMode: 'L3T3_KEY'} as const;
+		expect(nativePublishOptions(track as never, asked)).toMatchObject({
+			videoCodec: codec,
+			simulcast: false,
+			backupCodec: false,
+			scalabilityMode: undefined,
+		});
+		frames.close();
+	});
+
+	it('tells the engine about a new codec first, then the worker, and only when it changes', () => {
+		const order: Array<string> = [];
+		const {frames, worker} = make('av1', (codec) => order.push(`engine ${codec}`));
+		encryptedFeedFor(frames, worker);
+		expect(worker.posted[0].message).toMatchObject({kind: 'nativeFrames', data: {codec: 'av1'}});
+		worker.postMessage = (message: never) => {
+			const {kind, data} = message as {kind: string; data: {codec?: string}};
+			order.push(`${kind} ${data.codec}`);
+		};
+		frames.setCodec('av1');
+		expect(order).toEqual([]);
+		frames.setCodec('h264');
+		frames.setCodec('h264');
+		expect(frames.codec).toBe('h264');
+		expect(order).toEqual(['engine h264', 'nativeFramesCodec h264']);
+		frames.close();
+	});
+
+	it('starts the worker with a codec that changed before publishing', () => {
+		const {frames, worker} = make('av1');
+		frames.setCodec('h264');
+		encryptedFeedFor(frames, worker);
+		expect(worker.posted[0].message).toMatchObject({kind: 'nativeFrames', data: {codec: 'h264'}});
+		frames.close();
+	});
+
+	it('follows the codec that was settled on, and refuses one the engine cannot make', () => {
+		const onCodec = vi.fn();
+		const {frames} = make('av1', onCodec);
+		const track = {};
+		setNativeFrames(track as never, frames);
+		settleNativeCodec(track as never, 'av1');
+		expect(onCodec).not.toHaveBeenCalled();
+		settleNativeCodec(track as never, 'h264');
+		expect(onCodec.mock.calls).toEqual([['h264']]);
+		expect(() => settleNativeCodec(track as never, 'vp8')).toThrow('a native share cannot be published as vp8');
+		expect(frames.codec).toBe('h264');
+		settleNativeCodec({} as never, 'vp8');
 		frames.close();
 	});
 

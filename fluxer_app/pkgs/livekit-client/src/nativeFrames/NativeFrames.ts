@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import type {TrackPublishOptions} from '../room/track/options.ts';
+import type {NativeCodec} from './NativeFrameSwap.ts';
 import type {NativeFramesMessage} from './nativeFrameSwaps.ts';
+
+export type {NativeCodec};
 
 const START_BITRATE_BPS = 4_000_000;
 const CONNECTION_SHARE = 0.8;
@@ -21,6 +24,9 @@ export interface NativeFramesOptions {
 	width: number;
 	height: number;
 	maxBitrateBps: number;
+	codec: NativeCodec;
+	/** Tells the engine to change codec. */
+	onCodec?: (codec: NativeCodec) => void;
 }
 
 interface Size {
@@ -48,6 +54,7 @@ export class NativeFrames {
 	height: number;
 	maxBitrateBps: number;
 	stats: NativeFramesStats | undefined;
+	private currentCodec: NativeCodec;
 	private worker: Worker | undefined;
 	private following: ReturnType<typeof setInterval> | undefined;
 	private closed = false;
@@ -56,6 +63,18 @@ export class NativeFrames {
 		this.width = options.width;
 		this.height = options.height;
 		this.maxBitrateBps = options.maxBitrateBps;
+		this.currentCodec = options.codec;
+	}
+
+	get codec(): NativeCodec {
+		return this.currentCodec;
+	}
+
+	setCodec(codec: NativeCodec): void {
+		if (this.closed || codec === this.currentCodec) return;
+		this.currentCodec = codec;
+		this.options.onCodec?.(codec);
+		this.post({kind: 'nativeFramesCodec', data: {id: this.id, codec}});
 	}
 
 	/** The connection estimate starts here. Starting it below what the engine sends makes it collapse and climb slowly. */
@@ -79,10 +98,8 @@ export class NativeFrames {
 		if (this.worker !== undefined) throw new Error('native frames cannot move to another worker');
 		this.worker = worker;
 		const {port, placeholder} = this.options;
-		worker.postMessage({kind: 'nativeFrames', data: {id: this.id, port, placeholder}} satisfies NativeFramesMessage, [
-			port,
-			placeholder,
-		]);
+		const data = {id: this.id, port, placeholder, codec: this.currentCodec};
+		worker.postMessage({kind: 'nativeFrames', data} satisfies NativeFramesMessage, [port, placeholder]);
 	}
 
 	start(sender: RTCRtpSender, state: SenderState): void {
@@ -189,13 +206,13 @@ export function nativeSize(track: MediaStreamTrack): Size | undefined {
 	return frames && {width: frames.width, height: frames.height};
 }
 
-/** One H.264 layer, whatever was asked for: the engine makes nothing else. */
+/** One layer in the engine's codec, whatever was asked for: the engine makes nothing else. */
 export function nativePublishOptions(track: MediaStreamTrack, options: TrackPublishOptions): TrackPublishOptions {
 	const frames = nativeFramesOf(track);
 	if (frames === undefined) return options;
 	return {
 		...options,
-		videoCodec: 'h264',
+		videoCodec: frames.codec,
 		simulcast: false,
 		backupCodec: false,
 		scalabilityMode: undefined,
@@ -205,6 +222,14 @@ export function nativePublishOptions(track: MediaStreamTrack, options: TrackPubl
 			priority: 'high',
 		},
 	};
+}
+
+/** LiveKit or the server may choose another codec than the one asked for, and viewers expect that one. */
+export function settleNativeCodec(track: MediaStreamTrack, codec: string | undefined): void {
+	const frames = nativeFramesOf(track);
+	if (frames === undefined) return;
+	if (codec !== 'h264' && codec !== 'av1') throw new Error(`a native share cannot be published as ${codec}`);
+	frames.setCodec(codec);
 }
 
 /** The limits for a sender whose track is only a placeholder. */
