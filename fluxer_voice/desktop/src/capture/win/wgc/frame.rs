@@ -671,6 +671,9 @@ pub(super) fn service_frame_control(
     if runtime.stop_requested.load(Ordering::Acquire) {
         return false;
     }
+    if runtime.rebuild_wait().is_some() {
+        return false;
+    }
     if runtime.gpu_rebuild_requested.swap(false, Ordering::AcqRel) {
         release_kept_frame(runtime, kept);
         second.abandon("the capture device is being replaced");

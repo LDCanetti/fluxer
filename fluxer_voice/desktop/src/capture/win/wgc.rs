@@ -549,6 +549,7 @@ pub(crate) struct WgcRuntime {
     device_recovery: Mutex<DeviceRecoveryTracker>,
     pending_frame_failures: WgcPendingFrameFailures,
     gpu_rebuild_requested: AtomicBool,
+    gpu_rebuild_due: Mutex<Instant>,
     device_rebuild_awaiting_frame: AtomicBool,
     nv12_output_repair_budget: Mutex<OutputRepairBudget>,
     nv12_output_repair_pending: AtomicU32,
@@ -621,6 +622,7 @@ impl WgcRuntime {
                 recovery: WgcAtomicFrameFailure::new(),
             },
             gpu_rebuild_requested: AtomicBool::new(false),
+            gpu_rebuild_due: Mutex::new(Instant::now()),
             device_rebuild_awaiting_frame: AtomicBool::new(false),
             nv12_output_repair_budget: Mutex::new(OutputRepairBudget::default()),
             nv12_output_repair_pending: AtomicU32::new(0),
@@ -817,6 +819,7 @@ impl WgcRuntime {
         self.last_height.store(height, Ordering::Release);
         self.last_timestamp_us
             .store(timestamp_us, Ordering::Release);
+        lock(&self.device_recovery).picture_delivered(Instant::now());
     }
 
     /// Ends a recovery. A duplicated picture does not, as it says nothing about the new session.
@@ -919,8 +922,13 @@ impl WgcRuntime {
         }
         let decision = lock(&self.device_recovery).observe_failure(failure);
         match decision {
-            DeviceRecoveryDecision::Rebuild { attempt, message } => {
+            DeviceRecoveryDecision::Rebuild {
+                attempt,
+                wait,
+                message,
+            } => {
                 assert!(attempt > 0);
+                *lock(&self.gpu_rebuild_due) = Instant::now() + wait;
                 let queued = self.gpu_rebuild_requested.compare_exchange(
                     false,
                     true,
@@ -937,11 +945,28 @@ impl WgcRuntime {
         }
     }
 
+    /// None when no rebuild is requested or when it is due.
+    fn rebuild_wait(&self) -> Option<Duration> {
+        if !self.gpu_rebuild_requested.load(Ordering::Acquire) {
+            return None;
+        }
+        lock(&self.gpu_rebuild_due)
+            .checked_duration_since(Instant::now())
+            .filter(|wait| !wait.is_zero())
+    }
+
+    fn needs_rebuild(&self) -> bool {
+        self.gpu_rebuild_requested.load(Ordering::Acquire) || self.removed_gpu_detected()
+    }
+
     fn report_failed_rebuild(&self, failure: &str) {
         self.diagnostic(failure);
         if target::exists(self.target()) {
             self.request_device_recovery(failure);
         } else {
+            // A window that replaces this one still needs the rebuild.
+            self.gpu_rebuild_requested.store(true, Ordering::Release);
+            self.frame_control_armed.store(true, Ordering::Release);
             // The failed rebuild may have left no session that could tell.
             self.on_item_closed();
         }
@@ -1513,8 +1538,16 @@ fn pump_until_stopped(
             release_kept_frame(runtime, &mut kept);
             return PumpExit::ItemClosed;
         }
+        if let Some(wait) = runtime.rebuild_wait() {
+            std::thread::park_timeout(wait);
+            continue;
+        }
         if service_frame_control(runtime, frame_pool, &mut kept, second) {
             return PumpExit::DeviceRebuilt;
+        }
+        // No source can use a device that waits for its rebuild.
+        if runtime.gpu_rebuild_requested.load(Ordering::Acquire) {
+            continue;
         }
         second.update(runtime, stall, &mut kept);
         if !runtime.frame_control_armed.load(Ordering::Acquire) {
@@ -1603,6 +1636,8 @@ fn follow_recreated_window(
             "WGC capture of the closed window did not release: {error}"
         ))
     })?;
+    // A second report of the same close would end the share.
+    runtime.item_closed.store(false, Ordering::Release);
     let replacement = match reacquire_window(runtime, previous) {
         WindowReacquire::Found(raw) => raw,
         WindowReacquire::NotFound => {
@@ -1610,20 +1645,37 @@ fn follow_recreated_window(
         }
         WindowReacquire::Stopped => return Err(WgcTerminalOutcome::Clean),
     };
-    let replacement_target = WgcTarget::Window(replacement);
-    runtime.replace_target(replacement_target);
-    let (next, _) = create_capture_item(replacement_target)
-        .and_then(|capture_item| build_pipeline(runtime, capture_item))
-        .map_err(|error| {
-            WgcTerminalOutcome::Failed(format!(
-                "WGC could not capture the recreated window: {error}"
-            ))
-        })?;
-    *pipeline = next;
+    if let Some(next) = capture_replacement(runtime, WgcTarget::Window(replacement))? {
+        *pipeline = next;
+    }
     runtime.diagnostic(&format!(
         "WGC followed the recreated window {previous:#x} to {replacement:#x} (attempt {attempt}/{WINDOW_REACQUIRE_LIMIT})"
     ));
     Ok(())
+}
+
+/// None when the device must be rebuilt first, which then captures the replacement.
+fn capture_replacement(
+    runtime: &Arc<WgcRuntime>,
+    replacement: WgcTarget,
+) -> Result<Option<WgcPipeline>, WgcTerminalOutcome> {
+    runtime.replace_target(replacement);
+    if !runtime.needs_rebuild() {
+        let built = create_capture_item(replacement)
+            .and_then(|capture_item| build_pipeline(runtime, capture_item));
+        match built {
+            // Lost while it was building, so even a finished session is useless.
+            _ if runtime.needs_rebuild() => {}
+            Ok((pipeline, _)) => return Ok(Some(pipeline)),
+            Err(error) => {
+                return Err(WgcTerminalOutcome::Failed(format!(
+                    "WGC could not capture the recreated window: {error}"
+                )));
+            }
+        }
+    }
+    runtime.request_device_recovery("the D3D11 device was lost while the window was recreated");
+    Ok(None)
 }
 
 fn build_pipeline(
@@ -1960,6 +2012,7 @@ mod tests {
         let runtime = runtime(open_window(), None);
         for attempt in 1..=DEVICE_RECOVERY_ATTEMPTS_MAX {
             runtime.report_failed_rebuild("no session");
+            assert_eq!(runtime.rebuild_wait().is_some(), attempt > 1);
             assert!(take_rebuild_request(&runtime));
             assert_eq!(attempts(&runtime), attempt);
             assert!(!runtime.stop_requested.load(Ordering::Acquire));
@@ -1976,7 +2029,6 @@ mod tests {
     fn a_failed_rebuild_of_a_closed_window_ends_the_share_as_closed() {
         let runtime = runtime(NO_SUCH_WINDOW, None);
         runtime.report_failed_rebuild("no session");
-        assert!(!take_rebuild_request(&runtime));
         assert!(matches!(
             runtime.take_terminal_outcome(),
             WgcTerminalOutcome::Closed(_)
@@ -1984,15 +2036,31 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_rebuild_of_a_recreated_window_follows_it() {
+    fn a_recreated_window_gets_the_rebuild_that_failed_for_the_old_one() {
         let identity = WindowIdentity {
             process_id: 1,
             class_name: "game".to_owned(),
         };
         let runtime = runtime(NO_SUCH_WINDOW, Some(identity));
-        runtime.report_failed_rebuild("no session");
-        assert!(!take_rebuild_request(&runtime));
+        runtime.request_device_recovery("lost");
+        assert!(take_rebuild_request(&runtime));
+        runtime.report_failed_rebuild("no device");
         assert!(runtime.item_closed.load(Ordering::Acquire));
         assert!(!runtime.stop_requested.load(Ordering::Acquire));
+        let captured = capture_replacement(&runtime, open_window());
+        assert!(matches!(captured, Ok(None)));
+        assert_eq!(runtime.target(), open_window());
+        assert!(take_rebuild_request(&runtime));
+        assert_eq!(attempts(&runtime), 1);
+    }
+
+    #[test]
+    fn a_recreated_window_waits_for_a_rebuild_requested_before_it_closed() {
+        let runtime = runtime(NO_SUCH_WINDOW, None);
+        runtime.request_device_recovery("lost");
+        let captured = capture_replacement(&runtime, open_window());
+        assert!(matches!(captured, Ok(None)));
+        assert!(take_rebuild_request(&runtime));
+        assert_eq!(attempts(&runtime), 1);
     }
 }
