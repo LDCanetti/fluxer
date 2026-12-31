@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import type {TrackPublishOptions} from '../room/track/options.ts';
+import type {TrackPublishOptions, VideoCodec} from '../room/track/options.ts';
 import type {NativeCodec} from './NativeFrameSwap.ts';
 import type {NativeFramesMessage} from './nativeFrameSwaps.ts';
 
@@ -222,6 +222,19 @@ export function nativePublishOptions(track: MediaStreamTrack, options: TrackPubl
 			priority: 'high',
 		},
 	};
+}
+
+/** The engine makes only H.264 and AV1, and LiveKit may pick any other codec that the server allows. */
+export function enabledNativeCodec(
+	track: MediaStreamTrack,
+	chosen: VideoCodec,
+	enabled: ReadonlyArray<{mime: string}>,
+): VideoCodec {
+	if (nativeFramesOf(track) === undefined || chosen === 'h264' || chosen === 'av1') return chosen;
+	const mimes = enabled.map(({mime}) => mime.toLowerCase());
+	if (mimes.length === 0 || mimes.includes('video/h264')) return 'h264';
+	if (mimes.includes('video/av1')) return 'av1';
+	throw new Error('a native share cannot be published: the server allows neither H.264 nor AV1');
 }
 
 /** LiveKit or the server may choose another codec than the one asked for, and viewers expect that one. */

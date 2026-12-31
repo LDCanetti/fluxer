@@ -485,6 +485,32 @@ describe('NativeFrameSwap with AV1', () => {
 		expect(second.out).toEqual(['b']);
 	});
 
+	it('keeps a waiting placeholder when the same share is routed to its sender again', async () => {
+		const {port, swap, feed, out, placeholder} = await running();
+		await placeholder();
+		const asked = port.count('keyFrame');
+		post('routeNativeFrames', {feed, id: swap});
+		expect(port.count('keyFrame')).toBe(asked + 1);
+		port.frame('old', false, 'av1');
+		await vi.advanceTimersByTimeAsync(0);
+		expect(out).toEqual(['a']);
+		port.frame('b', true, 'av1');
+		await vi.advanceTimersByTimeAsync(0);
+		port.frame('c', false, 'av1');
+		await placeholder();
+		expect(out).toEqual(['a', 'b', 'c']);
+	});
+
+	it('starts over with a key frame when nothing waits while its share is routed again', async () => {
+		const {port, swap, feed, out, placeholder} = await running();
+		post('routeNativeFrames', {feed, id: swap});
+		await placeholder();
+		port.frame('old', false, 'av1');
+		port.frame('b', true, 'av1');
+		await vi.advanceTimersByTimeAsync(0);
+		expect(out).toEqual(['a', 'b']);
+	});
+
 	it('carries a waiting placeholder over to another share on the same sender', async () => {
 		const {swap, feed, out, placeholder} = await running();
 		const next = harness('av1');

@@ -202,7 +202,7 @@ const voiceState = (id: string, watching: boolean) => ({
 });
 
 /** A running share in a call with a viewer who can play everything. */
-async function sharing({track = nativeTrack('av1'), serverPicks = null as string | null, on = true} = {}) {
+async function sharing({track = nativeTrack('av1'), server = {picks: null as string | null}, on = true} = {}) {
 	const listeners = new Map<string, Listener>();
 	const remoteParticipants = new Map<string, {identity: string}>();
 	const published = (mediaStreamTrack: MediaStreamTrack, videoCodec: string) => {
@@ -229,7 +229,7 @@ async function sharing({track = nativeTrack('av1'), serverPicks = null as string
 			participant.publications = [];
 		},
 		publishTrack: async (next: MediaStreamTrack, options: {videoCodec: string}) => {
-			const codec = serverPicks ?? (nativePublishOptions(next, options as never).videoCodec as string);
+			const codec = server.picks ?? (nativePublishOptions(next, options as never).videoCodec as string);
 			steps.push(`publish ${codec}`);
 			participant.publications = [published(next, codec)];
 		},
@@ -360,7 +360,7 @@ describe('a codec change that a viewer needs', () => {
 	});
 
 	it('is not tried for ever when the connection keeps choosing AV1', async () => {
-		const call = await sharing({track: mediaTrack(), serverPicks: 'av1'});
+		const call = await sharing({track: mediaTrack(), server: {picks: 'av1'}});
 		await call.join('b', NO_AV1);
 		await call.watch('b');
 		await vi.advanceTimersByTimeAsync(30_000);
@@ -369,6 +369,95 @@ describe('a codec change that a viewer needs', () => {
 		expect(tries).toBeLessThanOrEqual(8);
 		for (let event = 0; event < 5; event++) await call.watch('a');
 		expect(steps.length).toBe(tries);
+	});
+});
+
+describe('someone who cannot play AV1 and does not watch', () => {
+	const leave = (id: string) =>
+		voiceStates.handleGatewayVoiceStateUpdate('g', {...voiceState(id, false), channel_id: null} as never);
+
+	it('does not change the codec when they leave the call', async () => {
+		const call = await sharing();
+		await call.watch('b', false);
+		await call.join('b', NO_AV1);
+		leave('b');
+		await call.settle();
+		expect(voiceStates.getVoiceStateByConnectionId('b')).toBeNull();
+		await vi.advanceTimersByTimeAsync(20_000);
+		expect(call.codec).toBe('av1');
+	});
+
+	it('still counts as watching while their voice state was never known', async () => {
+		const call = await sharing();
+		await call.join('b', NO_AV1);
+		expect(call.codec).toBe('h264');
+	});
+
+	it('counts again when they are back and watch', async () => {
+		const call = await sharing();
+		await call.watch('b', false);
+		await call.join('b', NO_AV1);
+		leave('b');
+		await call.settle();
+		await call.watch('b');
+		expect(call.codec).toBe('h264');
+	});
+});
+
+describe('a codec change that did not work', () => {
+	it('is tried again after a switch to another source', async () => {
+		const server = {picks: 'av1' as string | null};
+		const call = await sharing({track: mediaTrack(), server});
+		await call.join('b', NO_AV1);
+		await call.watch('b');
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(call.codec).toBe('av1');
+		server.picks = null;
+		await call.watch('a');
+		expect(call.codec).toBe('av1');
+		const camera = switchToCamera(call);
+		await call.settle();
+		camera.open();
+		expect(await camera.switched).toBe(true);
+		await call.settle();
+		expect(call.codec).toBe('h264');
+	});
+
+	it.each(['switch', 'none'] as const)('is not tried for ever when it never works (%s)', async (then) => {
+		const call = await sharing({track: mediaTrack(), server: {picks: 'av1'}});
+		await call.join('b', NO_AV1);
+		await call.watch('b');
+		await vi.advanceTimersByTimeAsync(30_000);
+		if (then === 'switch') {
+			const camera = switchToCamera(call);
+			await call.settle();
+			camera.open();
+			await camera.switched;
+			await vi.advanceTimersByTimeAsync(30_000);
+		}
+		const tries = steps.length;
+		expect(tries).toBeLessThanOrEqual(16);
+		for (let event = 0; event < 5; event++) await call.watch('a');
+		expect(steps.length).toBe(tries);
+	});
+
+	it('is tried again by the next event after an error left the old share in place', async () => {
+		const call = await sharing({track: mediaTrack()});
+		const {unpublishTrack} = call.participant;
+		let failures = 0;
+		call.participant.unpublishTrack = async () => {
+			failures++;
+			throw new Error('no connection');
+		};
+		await call.join('b', NO_AV1);
+		await call.watch('b');
+		await vi.advanceTimersByTimeAsync(30_000);
+		expect(call.codec).toBe('av1');
+		expect(failures).toBeGreaterThan(0);
+		expect(failures).toBeLessThanOrEqual(4);
+		call.participant.unpublishTrack = unpublishTrack;
+		await call.watch('a');
+		expect(call.codec).toBe('h264');
 	});
 });
 

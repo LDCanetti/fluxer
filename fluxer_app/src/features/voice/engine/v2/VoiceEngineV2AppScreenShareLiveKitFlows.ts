@@ -774,6 +774,7 @@ export class VoiceEngineV2AppScreenShareLiveKitFlows {
 	): void {
 		assert.ok(participant);
 		if (didReplace) {
+			this.adapter.triedCodecPairs.clear();
 			this.adapter.transitionScreenShareLifecycleInternal({
 				type: 'share.resolve',
 				active: true,

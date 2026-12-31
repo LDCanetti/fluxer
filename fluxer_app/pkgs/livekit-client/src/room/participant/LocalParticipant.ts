@@ -33,6 +33,7 @@ import {
 	isFrameMetadataSupported,
 } from '../../frameMetadata/utils.ts';
 import {
+	enabledNativeCodec,
 	nativeFramesOf,
 	nativePublishOptions,
 	nativeSize,
@@ -986,6 +987,7 @@ export default class LocalParticipant extends Participant {
 				opts.videoCodec = selectPreferredVideoCodec(enabledVideoCodecs);
 			}
 		}
+		opts.videoCodec = enabledNativeCodec(track.mediaStreamTrack, opts.videoCodec, this.enabledPublishVideoCodecs);
 
 		const videoCodec = opts.videoCodec;
 		if (!supportsScalabilityMode()) {

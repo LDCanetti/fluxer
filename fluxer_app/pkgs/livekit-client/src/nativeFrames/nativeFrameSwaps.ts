@@ -32,7 +32,7 @@ function route(feed: string, id: string | undefined): void {
 	for (const [other, routed] of routes) {
 		if (routed === id && other !== feed) routes.set(other, NOTHING);
 	}
-	swaps.get(id)?.restart();
+	swaps.get(id)?.restart(previous === id);
 }
 
 /** Returns whether the message was for native frames. */

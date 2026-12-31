@@ -346,6 +346,7 @@ class ScreenShareCodecNegotiation {
 	private remoteCodecsByIdentity = new Map<string, Array<FluxerCodecAdvertisement>>();
 	private remoteFirstSeenAt = new Map<string, number>();
 	private answeredIdentities = new Set<string>();
+	private identitiesWithVoiceState = new Set<string>();
 	private graceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 	private rtcConnectionId = createId('rtc');
 	private mediaSessionId = createId('media');
@@ -482,6 +483,9 @@ class ScreenShareCodecNegotiation {
 		for (const participant of room?.remoteParticipants.values() ?? []) {
 			const {connectionId} = parseVoiceParticipantIdentity(participant.identity);
 			const viewerStreamKeys = getVoiceStateByConnectionIdFromMediaEngine(connectionId)?.viewer_stream_keys;
+			if (viewerStreamKeys !== undefined) this.identitiesWithVoiceState.add(participant.identity);
+			// Someone who leaves loses their voice state first, and must not count as a viewer until they are gone.
+			else if (this.identitiesWithVoiceState.has(participant.identity)) continue;
 			if (viewerStreamKeys === undefined || viewerStreamKeys.includes(streamKey)) {
 				viewers.add(participant.identity);
 			}
@@ -563,6 +567,7 @@ class ScreenShareCodecNegotiation {
 		this.remoteCodecsByIdentity.delete(identity);
 		this.remoteFirstSeenAt.delete(identity);
 		this.answeredIdentities.delete(identity);
+		this.identitiesWithVoiceState.delete(identity);
 	}
 
 	bind(room: Room): () => void {
@@ -619,6 +624,7 @@ class ScreenShareCodecNegotiation {
 		this.remoteCodecsByIdentity.clear();
 		this.remoteFirstSeenAt.clear();
 		this.answeredIdentities.clear();
+		this.identitiesWithVoiceState.clear();
 		this.mediaSessionId = createId('media');
 		this.negotiationSnapshot = createScreenShareCodecNegotiationSnapshot();
 	}

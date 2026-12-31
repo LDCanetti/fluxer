@@ -217,8 +217,10 @@ describe('codec', () => {
 			expect(readLocalScreenShareRequest({...REQUEST, codec})).toStrictEqual({...REQUEST, codec});
 			expect(readLocalScreenShareTarget({...target, codec})).toStrictEqual({...target, codec});
 		}
-		expect(readLocalScreenShareRequest(REQUEST)).toStrictEqual({...REQUEST});
-		expect(readLocalScreenShareTarget(target)).toStrictEqual(target);
+		for (const missing of [{}, {codec: undefined}]) {
+			expect(readLocalScreenShareRequest({...REQUEST, ...missing})).toStrictEqual({...REQUEST});
+			expect(readLocalScreenShareTarget({...target, ...missing})).toStrictEqual(target);
+		}
 	});
 
 	it('is refused by both readers when it is not one the engine knows', () => {

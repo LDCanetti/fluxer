@@ -58,8 +58,12 @@ export class NativeFrameSwap {
 		this.keepAlive = setInterval(() => this.onKeepAlive(), KEEP_ALIVE_MS);
 	}
 
-	/** The next frame goes to a different sender, so its viewers need a key frame first. */
-	restart(): void {
+	/** The next frame may go to a different sender, so its viewers need a key frame first. */
+	restart(sameSender = false): void {
+		if (sameSender && this.held !== undefined) {
+			this.startOver();
+			return;
+		}
 		this.live = false;
 		this.release();
 	}

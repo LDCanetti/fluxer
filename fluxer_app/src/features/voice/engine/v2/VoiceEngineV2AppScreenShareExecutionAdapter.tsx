@@ -195,7 +195,7 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 	private screenShareTrackingGeneration = 0;
 	private readonly reconciledCodecPairs = new Set<string>();
 	/** Changes that are under way, or that left the share in its old codec. Trying those again would never end. */
-	private readonly triedCodecPairs = new Set<string>();
+	readonly triedCodecPairs = new Set<string>();
 	private readonly verifiedCodecCorrectionsByTrack = new WeakMap<MediaStreamTrack, number>();
 	readonly liveKitFlows: VoiceEngineV2AppScreenShareLiveKitFlows;
 	readonly controllerRouting: VoiceEngineV2AppScreenShareControllerRouting;
@@ -531,9 +531,16 @@ class VoiceEngineV2AppScreenShareExecutionAdapter extends Store {
 		const pair = `${publishedOptions.videoCodec}|${codec}`;
 		if (this.triedCodecPairs.has(pair)) return;
 		this.triedCodecPairs.add(pair);
-		const republished = await this.liveKitFlows.republishActiveShareWithCodec(room, track, codec);
-		const now = getLocalScreenShareVideoPublications(participant)[0]?.options?.videoCodec;
-		if (!republished || now === 'h264' || now !== publishedOptions.videoCodec) this.triedCodecPairs.delete(pair);
+		let republished = false;
+		let cameBack = false;
+		try {
+			republished = await this.liveKitFlows.republishActiveShareWithCodec(room, track, codec);
+			const now = getLocalScreenShareVideoPublications(participant)[0];
+			// After an error the old publication may simply still be there.
+			cameBack = republished && now !== publication && now?.options?.videoCodec === publishedOptions.videoCodec;
+		} finally {
+			if (!cameBack || publishedOptions.videoCodec === 'h264') this.triedCodecPairs.delete(pair);
+		}
 		if (!republished) {
 			logger.warn('Failed to republish active screen share after a codec negotiation change', {
 				codec,
