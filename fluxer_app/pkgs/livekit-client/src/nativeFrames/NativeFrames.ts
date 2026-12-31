@@ -17,7 +17,11 @@ const OTHER_TRAFFIC_WEIGHT = 0.2;
 const MIN_CHANGE = 0.1;
 const SMALL_DROP_LASTS_MS = 2000;
 const RISE_WAIT_MS = 1000;
-// Without this wait, a connection that hovers just around the maximum would change the bitrate all the time.
+// The connection's estimate stops at about 1.5 times what is really sent. When the encoder makes less than its target,
+// 80% of that is only a little above the target, so waiting for a big rise would hold the share down for good.
+const MIN_SMALL_RISE = 0.02;
+// Without this wait, an uneven connection would change the bitrate all the time. It costs up to 10% of the bitrate for
+// 30 s after a drop, and more when the encoder makes less than about 92% of its target, because it can't climb then.
 const SMALL_RISE_AFTER_DROP_MS = 30_000;
 
 // The placeholder's own limits must never hold the engine's frames back.
@@ -125,12 +129,8 @@ export class NativeFrames {
 	private follow(sender: Pick<RTCRtpSender, 'getStats'>): void {
 		this.unfollow();
 		if (this.closed) return;
+		this.sendTarget(sendBitrate(undefined, this.maxBitrateBps));
 		const steps = new BitrateSteps();
-		const aim = (wantedBps: number): void => {
-			const bitrateBps = steps.next(wantedBps, this.maxBitrateBps, performance.now());
-			if (bitrateBps !== undefined) this.sendTarget(bitrateBps);
-		};
-		aim(sendBitrate(undefined, this.maxBitrateBps));
 		let previous: ConnectionSample | undefined;
 		let othersBps = 0;
 		const following = setInterval(async () => {
@@ -142,7 +142,11 @@ export class NativeFrames {
 				othersBps += (bps - othersBps) * OTHER_TRAFFIC_WEIGHT;
 			}
 			previous = sample;
-			aim(sendBitrate(sample.limitBps, this.maxBitrateBps, Math.max(0, othersBps)));
+			// Before the share sends anything, the estimate may only be about a microphone.
+			if (!sample.shareStarted) return;
+			const wantedBps = sendBitrate(sample.limitBps, this.maxBitrateBps, Math.max(0, othersBps));
+			const bitrateBps = steps.next(wantedBps, this.maxBitrateBps, performance.now());
+			if (bitrateBps !== undefined) this.sendTarget(bitrateBps);
 		}, FOLLOW_MS);
 		this.following = following;
 	}
@@ -189,15 +193,17 @@ export class BitrateSteps {
 		}
 		const drop = wantedBps < sentBps;
 		this.belowSince = drop ? (this.belowSince ?? nowMs) : undefined;
-		const big = Math.abs(wantedBps - sentBps) >= sentBps * MIN_CHANGE;
+		const change = Math.abs(wantedBps - sentBps) / sentBps;
+		const smallRise = change >= MIN_SMALL_RISE || wantedBps >= maxBps;
 		const due = drop
-			? big || nowMs - (this.belowSince ?? nowMs) >= SMALL_DROP_LASTS_MS
+			? change >= MIN_CHANGE || nowMs - (this.belowSince ?? nowMs) >= SMALL_DROP_LASTS_MS
 			: nowMs - this.changedAt >= RISE_WAIT_MS &&
-				(big || (wantedBps >= maxBps && nowMs - this.droppedAt >= SMALL_RISE_AFTER_DROP_MS));
+				(change >= MIN_CHANGE || (smallRise && nowMs - this.droppedAt >= SMALL_RISE_AFTER_DROP_MS));
 		if (!due || wantedBps === sentBps) return undefined;
 		this.sentBps = wantedBps;
 		this.changedAt = nowMs;
-		if (drop) this.droppedAt = nowMs;
+		// At the maximum it was the user who lowered it, not the connection.
+		if (drop && wantedBps < maxBps) this.droppedAt = nowMs;
 		this.belowSince = undefined;
 		return wantedBps;
 	}
@@ -208,6 +214,7 @@ interface ConnectionSample {
 	readonly limitBps: number;
 	/** Everything the connection has sent except this share's video. */
 	readonly otherBytes: number;
+	readonly shareStarted: boolean;
 }
 
 function connectionSample(stats: RTCStatsReport | undefined): ConnectionSample | undefined {
@@ -218,15 +225,20 @@ function connectionSample(stats: RTCStatsReport | undefined): ConnectionSample |
 	if (selected === undefined) return undefined;
 	let pair: RTCIceCandidatePairStats | undefined;
 	let shareBytes = 0;
+	let shareStarted = false;
 	stats?.forEach((entry) => {
 		if (entry.type === 'candidate-pair' && entry.id === selected) pair = entry;
-		if (entry.type === 'outbound-rtp') shareBytes += (entry.bytesSent ?? 0) + (entry.headerBytesSent ?? 0);
+		if (entry.type !== 'outbound-rtp') return;
+		shareBytes += (entry.bytesSent ?? 0) + (entry.headerBytesSent ?? 0);
+		// Not the header bytes: they include padding, which can go out before any video.
+		shareStarted ||= (entry.bytesSent ?? 0) > 0;
 	});
 	if (pair?.availableOutgoingBitrate === undefined) return undefined;
 	return {
 		atMs: pair.timestamp,
 		limitBps: pair.availableOutgoingBitrate,
 		otherBytes: (pair.bytesSent ?? 0) - shareBytes,
+		shareStarted,
 	};
 }
 

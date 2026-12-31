@@ -948,6 +948,7 @@ describe('publishing', () => {
 		const stats = new Map<string, unknown>([
 			['pair', {type: 'candidate-pair', id: 'pair', availableOutgoingBitrate: 10_000_000}],
 			['old', {type: 'candidate-pair', id: 'old', availableOutgoingBitrate: 1}],
+			['video', {type: 'outbound-rtp', id: 'video', bytesSent: 1, headerBytesSent: 0}],
 			['transport', {type: 'transport', id: 'transport', selectedCandidatePairId: 'pair'}],
 		]);
 		rtpSender.getStats = async () => stats;
@@ -956,7 +957,7 @@ describe('publishing', () => {
 		expect(worker.posted.at(-1)?.message).toMatchObject({kind: 'nativeFramesTarget', data: {bitrateBps: 8_000_000}});
 		// A camera on the same connection sends 3 Mbps next to the share's 5.
 		const pair = stats.get('pair') as Record<string, unknown>;
-		const sample = {pair, video: {type: 'outbound-rtp', id: 'video', bytesSent: 0, headerBytesSent: 0}};
+		const sample = {pair, video: {type: 'outbound-rtp', id: 'video', bytesSent: 1, headerBytesSent: 0}};
 		stats.set('video', sample.video);
 		Object.assign(pair, {timestamp: 0, bytesSent: 0});
 		for (let step = 1; step <= 25; step++) {
@@ -975,37 +976,82 @@ describe('publishing', () => {
 		vi.useRealTimers();
 	});
 
-	it('starts over with a new sender, and ignores the old connection from then on', async () => {
-		vi.useFakeTimers();
-		const {frames, worker} = make();
-		const track = {};
-		setNativeFrames(track as never, frames);
-		const statsAt = (availableOutgoingBitrate: number) =>
+	describe('with a connection of its own', () => {
+		beforeEach(() => {
+			vi.useFakeTimers();
+		});
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		const statsAt = (availableOutgoingBitrate: number, bytesSent = 1, headerBytesSent = 0) =>
 			new Map<string, unknown>([
 				['pair', {type: 'candidate-pair', id: 'pair', availableOutgoingBitrate}],
 				['transport', {type: 'transport', id: 'transport', selectedCandidatePairId: 'pair'}],
+				['video', {type: 'outbound-rtp', id: 'video', bytesSent, headerBytesSent}],
 			]);
-		const publish = (getStats: () => Promise<Map<string, unknown>>) => {
-			const rtpSender = {...makeSender(), getStats};
-			encryptedFeed(rtpSender as never, worker as never);
-			prepareSender(rtpSender as never, track as never, true);
+
+		const share = () => {
+			const {frames, worker} = make();
+			const track = {};
+			setNativeFrames(track as never, frames);
+			return {
+				frames,
+				publish(getStats: () => Promise<Map<string, unknown>>) {
+					const rtpSender = {...makeSender(), getStats};
+					encryptedFeed(rtpSender as never, worker as never);
+					prepareSender(rtpSender as never, track as never, true);
+				},
+				targets: () =>
+					worker.posted
+						.filter(({message}) => message.kind === 'nativeFramesTarget')
+						.map(({message}) => message.data.bitrateBps),
+			};
 		};
-		const targets = () =>
-			worker.posted
-				.filter(({message}) => message.kind === 'nativeFramesTarget')
-				.map(({message}) => message.data.bitrateBps);
-		let answerLate: (stats: Map<string, unknown>) => void = () => {};
-		publish(() => new Promise((resolve) => (answerLate = resolve)));
-		await vi.advanceTimersByTimeAsync(200);
-		publish(async () => statsAt(5_000_000));
-		answerLate(statsAt(15_000_000));
-		await vi.advanceTimersByTimeAsync(5000);
-		expect(targets()).toEqual([4_000_000, 4_000_000]);
-		publish(async () => statsAt(10_000_000));
-		await vi.advanceTimersByTimeAsync(5000);
-		expect(targets().slice(2)).toEqual([4_000_000, 8_000_000]);
-		frames.close();
-		vi.useRealTimers();
+
+		it('starts over with a new sender, and ignores the old connection from then on', async () => {
+			const {frames, publish, targets} = share();
+			let answerLate: (stats: Map<string, unknown>) => void = () => {};
+			publish(() => new Promise((resolve) => (answerLate = resolve)));
+			await vi.advanceTimersByTimeAsync(200);
+			publish(async () => statsAt(5_000_000));
+			answerLate(statsAt(15_000_000));
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(new Set(targets())).toEqual(new Set([4_000_000]));
+			const before = targets().length;
+			publish(async () => statsAt(10_000_000));
+			await vi.advanceTimersByTimeAsync(5000);
+			expect(targets().slice(before)).toEqual([4_000_000, 8_000_000]);
+			frames.close();
+		});
+
+		it('keeps the start bitrate until the share itself has sent something, however late that is', async () => {
+			const {frames, publish, targets} = share();
+			// Only a microphone so far, and padding does not count as video.
+			let stats = statsAt(300_000, 0, 500);
+			publish(async () => stats);
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(targets()).toEqual([4_000_000]);
+			stats = statsAt(6_000_000);
+			await vi.advanceTimersByTimeAsync(200);
+			expect(targets()).toEqual([4_000_000, 4_800_000]);
+			stats = statsAt(10_000_000);
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(targets()).toEqual([4_000_000, 4_800_000, 8_000_000]);
+			frames.close();
+		});
+
+		it('follows a low first estimate at once, and climbs from there in small steps too', async () => {
+			const {frames, publish, targets} = share();
+			let stats = statsAt(1_000_000);
+			publish(async () => stats);
+			await vi.advanceTimersByTimeAsync(200);
+			expect(targets()).toEqual([4_000_000, 800_000]);
+			stats = statsAt(1_050_000);
+			await vi.advanceTimersByTimeAsync(1000);
+			expect(targets()).toEqual([4_000_000, 800_000, 840_000]);
+			frames.close();
+		});
 	});
 });
 
@@ -1041,16 +1087,29 @@ describe('BitrateSteps', () => {
 		expect(changes(10, (ms) => (ms % 2000 === 0 ? 10 : 9.5))).toEqual([]);
 	});
 
-	it('sends a rise of 10% at most once a second, and no smaller one', () => {
-		expect(changes(10, (ms) => (ms < 1000 ? 10 : 10.9))).toEqual([]);
+	it('sends rises at most once a second, and none under 2%', () => {
+		expect(changes(10, (ms) => (ms < 1000 ? 10 : 10.19))).toEqual([]);
+		expect(changes(10, (ms) => (ms < 1000 ? 10 : 10.2))).toEqual([[1000, 10.2]]);
 		expect(changes(1.8, (ms) => 5 + ms / 200)).toEqual([
 			[200, 6],
 			[1200, 11],
 		]);
 	});
 
-	it('sends a smaller rise when it reaches the maximum', () => {
-		expect(changes(10, (ms) => (ms < 1000 ? 19 : 25))).toEqual([[1000, 20]]);
+	it('sends an even smaller rise when it reaches the maximum', () => {
+		expect(changes(10, (ms) => (ms < 1000 ? 19.8 : 25))).toEqual([[1000, 20]]);
+	});
+
+	it('sends only rises of 10% within 30 s after a drop', () => {
+		const wanted = (ms: number) => [10, 5][ms / TICK_MS] ?? (ms < 10_000 ? 5.4 : 5.5);
+		expect(changes(20, wanted)).toEqual([
+			[200, 5],
+			[10_000, 5.5],
+		]);
+		expect(changes(60, (ms) => [10, 5][ms / TICK_MS] ?? 5.4)).toEqual([
+			[200, 5],
+			[30_200, 5.4],
+		]);
 	});
 
 	it('waits a second after a drop before it rises again', () => {
@@ -1061,11 +1120,12 @@ describe('BitrateSteps', () => {
 	});
 
 	it.each([
-		{where: 'below the maximum', mbps: 12},
-		{where: 'around the maximum', mbps: 20},
-		{where: 'above the maximum', mbps: 25},
-	])('changes nothing while the connection hovers $where', ({mbps}) => {
-		expect(changes(60, (ms) => mbps * (1 + 0.04 * Math.sin((ms / 3000) * 2 * Math.PI)))).toEqual([]);
+		{where: 'below the maximum', mbps: 12, most: 4},
+		{where: 'around the maximum', mbps: 20, most: 0},
+		{where: 'above the maximum', mbps: 25, most: 0},
+	])('changes little while the connection swings by 4% $where', ({mbps, most}) => {
+		const swing = (ms: number) => mbps * (1 + 0.04 * Math.sin((ms / 3000) * 2 * Math.PI));
+		expect(changes(60, swing).length).toBeLessThanOrEqual(most);
 	});
 
 	it('returns to the maximum 30 s after a small drop, so that a slow wave costs little', () => {
@@ -1082,8 +1142,36 @@ describe('BitrateSteps', () => {
 		expect(steps.next(20_000_000, 20_000_000, 1200)).toBe(20_000_000);
 	});
 
+	it('still takes small rises after the user lowers the maximum, because the connection did not drop', () => {
+		const steps = new BitrateSteps();
+		steps.next(20_000_000, 20_000_000, 0);
+		expect(steps.next(6_000_000, 6_000_000, 200)).toBe(6_000_000);
+		expect(steps.next(6_300_000, 20_000_000, 1200)).toBe(6_300_000);
+	});
+
 	it.each([
-		{name: '8% a second', estimate: (ms: number) => 5 * 1.08 ** (ms / 1000), lateMs: 0, most: 18},
+		{output: 1, seconds: 22},
+		{output: 0.9, seconds: 22},
+		{output: 0.87, seconds: 40},
+		{output: 0.85, seconds: 80},
+	])('reaches the maximum within $seconds s when the encoder makes $output of its target', ({output, seconds}) => {
+		// WebRTC raises its estimate by 8% a second, up to 1.5 times what arrived plus 10 kbps.
+		let estimate = 5e6;
+		let target = 4e6;
+		const steps = new BitrateSteps();
+		steps.next(target, MAX, 0);
+		let ms = 0;
+		while (target < MAX && ms < 300_000) {
+			ms += TICK_MS;
+			const limit = 1.5 * output * target + 10_000;
+			if (estimate < limit) estimate = Math.min(limit, estimate * 1.08 ** (TICK_MS / 1000));
+			target = steps.next(sendBitrate(estimate, MAX), MAX, ms) ?? target;
+		}
+		expect(ms).toBeLessThanOrEqual(seconds * 1000);
+	});
+
+	it.each([
+		{name: '8% a second', estimate: (ms: number) => 5 * 1.08 ** (ms / 1000), lateMs: 400, most: 23},
 		{name: 'at a jump', estimate: (ms: number) => (ms < 1000 ? 5 : 30), lateMs: 0, most: 1},
 		{
 			name: 'in the second after a rise',
@@ -1101,23 +1189,30 @@ describe('BitrateSteps', () => {
 	});
 
 	it.each([
-		{where: 'below the maximum', mbps: 12, most: 4},
-		{where: 'around the maximum', mbps: 20, most: 6},
-	])('turns a noisy minute $where into a few changes', ({mbps, most}) => {
+		{where: 'below the maximum', mbps: 12, average: 6},
+		{where: 'around the maximum', mbps: 20, average: 4},
+	])('turns noisy minutes $where into a few changes each', ({mbps, average}) => {
 		let seed = 1;
 		const random = () => {
 			seed = (seed * 48_271) % 2_147_483_647;
 			return seed / 2_147_483_647;
 		};
-		// Neighbouring estimates resemble each other, and most stay within 4%.
-		let drift = 0;
-		const noisy = Array.from({length: 301}, () => {
-			drift = drift * 0.8 + (random() - 0.5) * 0.045;
-			return mbps * (1 + drift);
-		});
-		const every = noisy.filter((value, i) => i > 0 && Math.min(20, value) !== Math.min(20, noisy[i - 1])).length;
-		const sent = changes(60, (ms) => noisy[ms / TICK_MS]);
-		expect(every).toBeGreaterThan(100);
-		expect(sent.length).toBeLessThanOrEqual(most);
+		const minutes = 100;
+		let before = 0;
+		let now = 0;
+		for (let minute = 0; minute < minutes; minute++) {
+			// Neighbouring estimates resemble each other, and most stay within 4%.
+			let drift = 0;
+			const noisy = Array.from({length: 301}, () => {
+				drift = drift * 0.8 + (random() - 0.5) * 0.045;
+				return Math.min(20, mbps * (1 + drift));
+			});
+			before += noisy.filter((value, i) => i > 0 && value !== noisy[i - 1]).length;
+			const sent = changes(60, (ms) => noisy[ms / TICK_MS]).length;
+			expect(sent).toBeLessThanOrEqual(12);
+			now += sent;
+		}
+		expect(before / minutes).toBeGreaterThan(100);
+		expect(now / minutes).toBeLessThanOrEqual(average);
 	});
 });
