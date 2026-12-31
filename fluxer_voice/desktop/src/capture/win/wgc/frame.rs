@@ -9,7 +9,7 @@ use super::{
     WGC_MAX_CONSECUTIVE_FRAME_FAILURES, WGC_MAX_DIMENSION, WgcCaptureFormat, WgcDropReason,
     WgcFrameFailure, WgcFrameFailureKind, WgcRuntime, lock, pack_i32_pair, pack_u32_pair,
 };
-use crate::capture::gpu_backlog::KeptFrame;
+use crate::capture::gpu_backlog::{KeptFrame, Refusal};
 use crate::capture::source_switch::MonotonicStamp;
 use crate::capture::win::nv12_gpu::{Nv12Conversion, Nv12ConvertedFrame, Nv12OutputQuarantine};
 use std::sync::Arc;
@@ -215,11 +215,8 @@ fn process_worker_frame(
         ))),
     };
     let mut frame = frame;
-    if let Ok(WgcFrameProcessingOutcome::Dropped(
-        reason @ (WgcDropReason::GpuBacklog
-        | WgcDropReason::Pacing
-        | WgcDropReason::Nv12OutputBackpressure),
-    )) = processing
+    if let Ok(WgcFrameProcessingOutcome::Dropped(reason)) = processing
+        && let Some(refusal) = refusal(reason)
     {
         let refused = WgcNewestFrame {
             frame,
@@ -227,9 +224,8 @@ fn process_worker_frame(
             arrived_at,
             refused_before: true,
         };
-        let must_deliver = must_deliver || matches!(reason, WgcDropReason::GpuBacklog);
         // A kept frame holds one of the pool's two buffers. The next frame lands in the other and frees it.
-        let Some(droppable) = kept.refused(refused, must_deliver) else {
+        let Some(droppable) = kept.refused(refused, refusal, must_deliver) else {
             if !refused_before {
                 runtime.note_dropped_frame(reason);
             }
@@ -246,6 +242,16 @@ fn process_worker_frame(
     match complete_captured_frame(runtime, processing, preceding_failure, close) {
         Some(failure) => record_frame_failure(runtime, failure.failure, failure.recovery_required),
         None => runtime.reset_frame_failures(),
+    }
+}
+
+/// None when the frame can't be sent later either.
+fn refusal(reason: WgcDropReason) -> Option<Refusal> {
+    match reason {
+        WgcDropReason::GpuBacklog => Some(Refusal::Backlog),
+        WgcDropReason::Pacing => Some(Refusal::Pacing),
+        WgcDropReason::Nv12OutputBackpressure => Some(Refusal::OutputBackpressure),
+        _ => None,
     }
 }
 

@@ -15,7 +15,7 @@ use super::target::{self, WgcTarget, WindowState};
 use super::thread::WinRtApartment;
 use super::{EventGate, ScreenCaptureStarted, SessionOptionsApplied, WindowsFrameSink};
 use crate::capture::events::{CaptureCondition, CaptureEventKind};
-use crate::capture::gpu_backlog::KeptFrame;
+use crate::capture::gpu_backlog::{BACKLOG_RETRY_AFTER, KeptFrame};
 use crate::capture::recovery::{
     DeviceRecoveryDecision, DeviceRecoverySnapshot, DeviceRecoveryTracker,
     OUTPUT_REPAIR_ATTEMPTS_MAX, OutputRepairBudget, OutputRepairDecision,
@@ -1484,7 +1484,11 @@ fn pump_until_stopped(
         if runtime.frame_control_armed.load(Ordering::Acquire) {
             continue;
         }
-        std::thread::park_timeout(kept.wait(FRAME_STALL_POLL));
+        match kept.wait(FRAME_STALL_POLL) {
+            // A park can last until the next system timer tick, up to 16 ms. A sleep is precise.
+            soon if soon <= BACKLOG_RETRY_AFTER => std::thread::sleep(soon),
+            wait => std::thread::park_timeout(wait),
+        }
     }
 }
 

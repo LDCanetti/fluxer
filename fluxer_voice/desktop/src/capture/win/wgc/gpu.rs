@@ -486,7 +486,14 @@ impl WgcGpu {
 
     pub(super) fn admits_capture(&mut self) -> bool {
         let now_us = self.backlog_now_us();
-        self.backlog.admits(now_us)
+        let was_off = self.backlog.switched_off();
+        let admitted = self.backlog.admits(now_us);
+        if self.backlog.switched_off() && !was_off {
+            eprintln!(
+                "fluxer-voice: screen share: the graphics card never reports finished work, so captures no longer wait for it"
+            );
+        }
+        admitted
     }
 
     pub(super) fn prepare(&mut self, request: WgcGpuPreparation) -> Result<WgcGpuPrepared, String> {
